@@ -3,7 +3,7 @@
 Automatic tuning tool for the **BMW Siemens MS43** ECU running the
 [MS43X custom firmware](https://www.ms4x.net/index.php?title=MS43X_Custom_Firmware)
 in speed-density (MAP) mode. It reads your XDF definition, your ROM binary and
-CSV datalogs, learns how far every cell of the eight MAP-based VE tables
+CSV or TunerPro XDL datalogs, learns how far every cell of the eight MAP-based VE tables
 (VANOS overlap steps 1–8) is off, and produces a ready-to-flash `.bin`.
 
 Created by **[sorek.uk](https://sorek.uk)** · hosted instance:
@@ -43,7 +43,7 @@ This tool only makes sense together with the MS4x community's work:
   `accelerator pedal (%) > 1` keeps only samples with the throttle applied.
 - **Per-cell parameter previews**: measured AFR, target, lambda, sample count,
   or **any** logged column (knock, IAT, pedal …) averaged into the grid.
-- **Multiple logs**: add as many CSVs as you like — they must share identical
+- **Multiple logs**: add multiple logs — they must share identical
   headers (mismatches are rejected). Channels are auto-detected and re-mappable.
 - **Outputs**: the tuned binary (only VE bytes differ from your original —
   everything else is byte-identical) and a full CSV change report.
@@ -62,6 +62,8 @@ Grab `MS43XVEAutoTuner.exe` from the
 [**Releases**](../../releases) page and double-click it. A dedicated app window
 opens (backed by a local server); closing the window stops the server.
 Nothing is installed; your recent files are remembered in `%LOCALAPPDATA%\MS4X-VE-AutoTune`.
+
+XDL import supports the Logeditor MS43X layout (TunerPro XDL v3 with 73-byte DATAREPLY packets). The decoder uses the Logeditor ADX wideband calibration on both banks (7.3125 AFR + 2.375 AFR/V × input voltage). For a different layout or wideband calibration, export a CSV using the matching ADX.
 
 ### From source
 

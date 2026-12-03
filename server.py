@@ -335,9 +335,9 @@ def pick_files(kind):
     try:
         if kind == "logs":
             paths = filedialog.askopenfilenames(
-                parent=root, title="Select CSV datalogs",
+                parent=root, title="Select CSV or XDL datalogs",
                 initialdir=STATE.dirs.get("log") or None,
-                filetypes=[("CSV logs", "*.csv"), ("All files", "*.*")])
+                filetypes=[("Datalogs", ("*.csv", "*.xdl")), ("All files", "*.*")])
             result = list(paths)
         else:
             p = filedialog.askopenfilename(
@@ -1202,14 +1202,14 @@ def file_input_rows():
             '<div class="row"><input type="text" data-bind="binPath" placeholder="or type a .bin path" spellcheck="false">'
             '<button class="btn" data-on:click="@post(\'/api/pick/bin\')">📁 Browse…</button>'
             '<button class="btn" data-on:click="@post(\'/api/bin\')">Load</button></div>',
-            '<div class="row"><textarea data-bind="logPath" rows="2" placeholder="or type CSV log path(s) — one per line" spellcheck="false"></textarea>'
+            '<div class="row"><textarea data-bind="logPath" rows="2" placeholder="or type CSV or XDL log path(s) — one per line" spellcheck="false"></textarea>'
             '<button class="btn" data-on:click="@post(\'/api/pick/logs\')">📁 Browse…</button>'
             '<button class="btn" data-on:click="@post(\'/api/logs/add\')">Add</button></div>',
         )
     return (
         '<div class="row"><button class="btn wide" data-on:click="uploadPick(\'xdf\')">📁 Upload .xdf…</button></div>',
         '<div class="row"><button class="btn wide" data-on:click="uploadPick(\'bin\')">📁 Upload .bin…</button></div>',
-        '<div class="row"><button class="btn wide" data-on:click="uploadPick(\'log\')">📁 Upload CSV log(s)…</button></div>',
+        '<div class="row"><button class="btn wide" data-on:click="uploadPick(\'log\')">📁 Upload CSV or XDL log(s)…</button></div>',
     )
 
 
@@ -1328,7 +1328,7 @@ async def recent_load(kind: str, i: int, signals: dict = Depends(read_signals)):
     return _def_events()
 
 
-def _def_events():
+def _def_events(*extra_events):
     """Patches after any definition/binary/log change."""
     return ds(*msg_events(
         SSE.patch_elements(recents_frag(), selector='#recents', mode='inner'),
@@ -1338,25 +1338,47 @@ def _def_events():
         SSE.patch_elements(optsrow_frag(), selector='#optsrow', mode='inner'),
         SSE.patch_elements(rules_frag(), selector='#rulesfrag', mode='inner'),
         SSE.patch_elements(statusbar_frag(), selector='#statusbar', mode='inner'),
-        _state_signals()))
+        _state_signals(), *extra_events))
+
+
+def _load_path_or_nearby(signals, key, extension, selected_path, loader):
+    path = (signals.get(key) or '').strip().strip('"').strip()
+    if path:
+        loader(path)
+        return _def_events()
+    if WEB_MODE or selected_path:
+        return _def_events()
+
+    entry_point = sys.executable if getattr(sys, 'frozen', False) else __file__
+    folder = os.path.dirname(os.path.abspath(entry_point))
+    try:
+        with os.scandir(folder) as entries:
+            matches = [entry.path for entry in entries
+                       if entry.name.lower().endswith(extension) and entry.is_file()]
+    except OSError as exc:
+        STATE.log(f"!! Could not scan the program folder: {exc}")
+        return _def_events()
+
+    if len(matches) == 1:
+        if loader(matches[0]):
+            return _def_events(SSE.patch_signals({key: matches[0]}))
+    elif not matches:
+        STATE.log(f"No {extension} file next to the program. Browse or enter its path.")
+    else:
+        STATE.log(f"Multiple {extension} files next to the program. Browse or enter a path.")
+    return _def_events()
 
 
 @app.post("/api/xdf")
 async def api_xdf(signals: dict = Depends(read_signals)):
     sig = _sync_channels(_sig(signals))
-    path = (sig.get('xdfPath') or '').strip().strip('"')
-    if path:
-        load_xdf(path)
-    return _def_events()
+    return _load_path_or_nearby(sig, 'xdfPath', '.xdf', STATE.xdf_path, load_xdf)
 
 
 @app.post("/api/bin")
 async def api_bin(signals: dict = Depends(read_signals)):
     sig = _sync_channels(_sig(signals))
-    path = (sig.get('binPath') or '').strip().strip('"')
-    if path:
-        load_bin(path)
-    return _def_events()
+    return _load_path_or_nearby(sig, 'binPath', '.bin', STATE.bin_path, load_bin)
 
 
 def _logs_events(sig):
@@ -1454,7 +1476,7 @@ async def api_upload(request: Request):
         if not name or not data:
             continue
         ext = os.path.splitext(name)[1].lower()
-        kind = {'.xdf': 'xdf', '.bin': 'bin', '.csv': 'log'}.get(ext)
+        kind = {'.xdf': 'xdf', '.bin': 'bin', '.csv': 'log', '.xdl': 'log'}.get(ext)
         if kind is None:
             STATE.log(f"!! Dropped file ignored (unknown type): {name}")
             continue
