@@ -1,4 +1,4 @@
-"""CSV datalog loading and channel auto-detection."""
+"""CSV and XDL datalog loading and channel auto-detection."""
 import csv
 import io
 import re
@@ -6,6 +6,7 @@ import re
 import numpy as np
 
 from .robustio import read_bytes_robust
+from .xdl import parse_xdl
 
 
 def _norm(s):
@@ -16,9 +17,11 @@ CHANNEL_PATTERNS = {
     'rpm':       ['engine speed rpm', 'engine rpm', 'rpm', 'engine speed'],
     'map':       ['map bar', 'map kpa', 'map', 'manifold air pressure', 'manifold pressure'],
     'vetable':   ['active ve table u', 'active ve table', 've table', 'active ve'],
-    'afr1':      ['afr 1 afr', 'afr1 afr', 'afr 1', 'afr1', 'wideband 1 afr', 'lambda 1',
+    'afr1':      ['downstream lambda sensor input bank 1 lsdowninput1 afr',
+                  'afr 1 afr', 'afr1 afr', 'afr 1', 'afr1', 'wideband 1 afr', 'lambda 1',
                   'wideband afr 1', 'afr'],
-    'afr2':      ['afr 2 afr', 'afr2 afr', 'afr 2', 'afr2', 'wideband 2 afr', 'lambda 2',
+    'afr2':      ['downstream lambda sensor input bank 2 lsdowninput2 afr',
+                  'afr 2 afr', 'afr2 afr', 'afr 2', 'afr2', 'wideband 2 afr', 'lambda 2',
                   'wideband afr 2'],
     'afrtarget': ['air fuel ratio target', 'afr target', 'target afr', 'afr targ',
                   'lambda target'],
@@ -109,7 +112,7 @@ def guess_map_scale(header, col, units=None):
 
 
 class LogFile:
-    """One parsed CSV log: numeric columns cached as float arrays."""
+    """One parsed datalog: numeric columns cached as float arrays."""
     def __init__(self, path=None, *, name=None, data=None):
         """Desktop: path on disk. Web: pass name + data (bytes, never stored)."""
         self.path = name if name is not None else path
@@ -124,6 +127,10 @@ class LogFile:
     def _parse(self):
         try:
             raw = self._bytes if self._bytes is not None else read_bytes_robust(self.path)
+            if str(self.path).lower().endswith('.xdl'):
+                self.header, self.data = parse_xdl(raw)
+                self.rows = len(self.data[0])
+                return
             text = raw.decode('utf-8-sig', errors='replace')
             rdr = csv.reader(io.StringIO(text, newline=''))
             rows = iter(rdr)

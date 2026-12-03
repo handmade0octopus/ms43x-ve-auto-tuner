@@ -29,11 +29,11 @@
     <section class="card">
       <h2>2 · Datalogs</h2>
       <!--SERVER:logrow-->
-      <div class="small dim">multi-select CSVs in the browser — all logs must share identical headers</div>
+      <div class="small dim">select multiple CSV or XDL logs — all logs must share identical headers</div>
       <div id="loglist" class="loglist"><!--SERVER:loglist--></div>
       <div id="chanmap"><!--SERVER:chanmap--></div>
       <div id="optsrow"><!--SERVER:optsrow--></div>
-      <div class="small dim" style="margin-top:4px">tip: you can also drag &amp; drop CSV / XDF / BIN files anywhere on this page</div>
+      <div class="small dim" style="margin-top:4px">tip: you can also drag &amp; drop CSV / XDL / XDF / BIN files anywhere on this page</div>
     </section>
 
     <section class="card">
@@ -157,12 +157,12 @@
 <footer><div id="msglog" class="mono"><!--SERVER:msglog--></div></footer>
 
 <button id="refreshbtn" class="hidden" data-on:click="@post('/api/refresh')"></button>
-<div id="dropzone" class="hidden"><div>drop CSV · XDF · BIN files</div></div>
+<div id="dropzone" class="hidden"><div>drop CSV · XDL · XDF · BIN files</div></div>
 
 <!-- hidden file inputs behind the Upload buttons (web mode; also usable on desktop) -->
 <input type="file" id="file-xdf" class="hidden" accept=".xdf">
 <input type="file" id="file-bin" class="hidden" accept=".bin">
-<input type="file" id="file-log" class="hidden" accept=".csv" multiple>
+<input type="file" id="file-log" class="hidden" accept=".csv,.xdl" multiple>
 
 <script>
 // ---- per-control help tooltips (? icons) ----
