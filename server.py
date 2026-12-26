@@ -13,6 +13,7 @@ import asyncio
 import collections
 import contextvars
 import csv
+import functools
 import hashlib
 import html
 import io
@@ -43,7 +44,10 @@ from core.samples import (combine_banks, in_cell_scatter, looks_like_lambda,
                           shift_earlier, time_to_seconds)
 
 APP_NAME = "MS43X VE auto-tuner"
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.3.1"
+APP_SUMMARY = ("Free tool that corrects the VE tables of the MS43X custom firmware (BMW Siemens MS43, M54) "
+               "from your datalogs. Load the binary and a log, check the changes, save a corrected file. "
+               "Also moves tunes between MS43X001 and MS43X002.")
 
 # -----------------------------------------------------------------------------
 # colors (heatmap)
@@ -105,6 +109,9 @@ CHANNEL_KEYS = ['rpm', 'map', 'vetable', 'afrtarget', 'afr1', 'afr2',
 # files come in through browser uploads / drag & drop and results are
 # downloaded through the browser instead of native Save As dialogs.
 WEB_MODE = bool(os.environ.get('VE_WEB') or '--web' in sys.argv[1:])
+# Address of a public instance. Only then may search engines list it and do shared
+# links get a preview; private instances and the desktop app stay unlisted.
+PUBLIC_URL = os.environ.get('VE_PUBLIC_URL', '').strip().rstrip('/') if WEB_MODE else ''
 MB = 1024 * 1024
 # total upload size accepted by /api/upload (guard for public deployments)
 MAX_UPLOAD = int(os.environ.get('VE_MAX_UPLOAD_MB', '256')) * MB
@@ -960,6 +967,57 @@ def _base(path):
     return esc(os.path.basename(path)) if path else ''
 
 
+def meta_frag():
+    """Search engine and link preview tags of the page head."""
+    out = [f'<meta name="description" content="{esc(APP_SUMMARY)}">']
+    if not PUBLIC_URL:
+        return out[0] + '<meta name="robots" content="noindex">'
+    url = esc(PUBLIC_URL)
+    out.append(f'<link rel="canonical" href="{url}/">')
+    for key, val in (('type', 'website'), ('site_name', APP_NAME), ('url', f'{url}/'),
+                     ('title', 'MS43X VE auto-tuner: VE tables from your datalogs'),
+                     ('description', esc(APP_SUMMARY)),
+                     ('image', f'{url}/static/preview.png?v={APP_VERSION}'),
+                     ('image:width', '1200'), ('image:height', '630'),
+                     ('image:alt', 'A VE table coloured by the correction of each cell')):
+        out.append(f'<meta property="og:{key}" content="{val}">')
+    out.append('<meta name="twitter:card" content="summary_large_image">')
+    return '\n'.join(out)
+
+
+@functools.lru_cache(maxsize=1)
+def changelog_frag():
+    """CHANGELOG.md as HTML. Knows only the Markdown used there: headings, lists,
+    paragraphs, bold, code and links."""
+    try:
+        with open(resource_path('CHANGELOG.md'), encoding='utf-8') as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return '<p>The changelog is missing.</p>'
+
+    def inline(txt):
+        txt = esc(txt)
+        txt = re.sub(r'`([^`]+)`', r'<code>\1</code>', txt)
+        txt = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', txt)
+        return re.sub(r'\[([^\]]+)\]\((https://[^)\s]+)\)',
+                      r'<a href="\2" target="_blank" rel="noopener">\1</a>', txt)
+    out, in_list = [], False
+    for ln in lines:
+        item = ln.startswith('- ')
+        if in_list != item and (item or ln.strip()):
+            out.append('<ul>' if item else '</ul>')
+            in_list = item
+        if item:
+            out.append(f'<li>{inline(ln[2:])}</li>')
+        elif ln.startswith('### '):
+            out.append(f'<h4>{inline(ln[4:])}</h4>')
+        elif ln.startswith('## '):
+            out.append(f'<h3>{inline(ln[3:])}</h3>')
+        elif ln.strip() and not ln.startswith('# '):
+            out.append(f'<p>{inline(ln)}</p>')
+    return ''.join(out) + ('</ul>' if in_list else '')
+
+
 def msglog_frag():
     lines = []
     for m in STATE.messages[-60:]:
@@ -1507,8 +1565,8 @@ def empty_frag():
     privacy = ('<p class="dim small">Files stay in the memory of your session and are never written to the server’s disk. '
                'They are discarded after 24 hours without use.</p>' if WEB_MODE else '')
     return (f'<div class="empty"><h1>Correct your VE tables from datalogs</h1>'
-            f'<p class="dim">Compares the measured mixture with the target for every cell of the eight MAP-based '
-            f'VE tables and writes a corrected binary.</p><div class="starts">{"".join(cards)}</div>{cta}{privacy}</div>')
+            f'<p class="dim">For the MS43X custom firmware of the BMW Siemens MS43. Compares the measured mixture '
+            f'with the target for every cell of the eight MAP-based VE tables and writes a corrected binary.</p><div class="starts">{"".join(cards)}</div>{cta}{privacy}</div>')
 
 
 def update_frag():
@@ -1756,7 +1814,7 @@ SESSION_TTL = 24 * 3600
 
 # requests that never need a session (health probes must not create any: they
 # carry no cookie and would push real users out of the LRU)
-_STATELESS = ('/static/', '/healthz', '/favicon.ico', '/robots.txt')
+_STATELESS = ('/static/', '/healthz', '/favicon.ico', '/robots.txt', '/sitemap.xml')
 # these wait for a dialog or an upload and take the state lock themselves
 _SELF_LOCKING = ('/api/pick/', '/api/save/', '/api/upload')
 
@@ -1844,6 +1902,7 @@ def index():
     except OSError:
         return HTMLResponse("<h1>web/index.html missing</h1>", status_code=500)
     frags = {'signals': esc(json.dumps(page_signals())), 'version': APP_VERSION,
+             'meta': meta_frag(), 'changelog': changelog_frag(),
              'steps': steps_frag(), 'output': output_frag(),
              'pathfiles': path_rows('files'), 'pathlogs': path_rows('logs'),
              'addlogs': _picker('log', 'Add logs…', 'btn wide'), 'stock': stock_frag(),
@@ -1860,6 +1919,22 @@ def index():
 def favicon():
     p = resource_path("web/static/favicon.ico")
     return FileResponse(p) if os.path.exists(p) else Response(status_code=204)
+
+
+@app.api_route("/robots.txt", methods=["GET", "HEAD"])
+def robots():
+    text = (f'User-agent: *\nAllow: /\nDisallow: /api/\n\nSitemap: {PUBLIC_URL}/sitemap.xml\n' if PUBLIC_URL
+            else 'User-agent: *\nDisallow: /\n')
+    return Response(text, media_type='text/plain')
+
+
+@app.api_route("/sitemap.xml", methods=["GET", "HEAD"])
+def sitemap():
+    if not PUBLIC_URL:
+        return Response(status_code=404)
+    return Response('<?xml version="1.0" encoding="UTF-8"?>\n'
+                    '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+                    f'<url><loc>{esc(PUBLIC_URL)}/</loc></url></urlset>\n', media_type='application/xml')
 
 
 # -----------------------------------------------------------------------------

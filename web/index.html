@@ -3,9 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="robots" content="noindex">
+<!--SERVER:meta-->
 <meta name="color-scheme" content="dark">
-<title>MS43X VE auto-tuner</title>
+<title>MS43X VE auto-tuner: VE tables from datalogs (BMW MS43)</title>
 <link rel="icon" href="/static/favicon.ico">
 <link rel="stylesheet" href="/static/style.css?v=<!--SERVER:version-->">
 <script type="module" src="/static/datastar.js?v=<!--SERVER:version-->"></script>
@@ -153,10 +153,18 @@
 
 <footer>
   <details id="logbox">
-    <summary><span class="dim">Log</span><span id="lastmsg"><!--SERVER:lastmsg--></span><span class="dim ver">v<!--SERVER:version--></span></summary>
+    <summary><span class="dim">Log</span><span id="lastmsg"><!--SERVER:lastmsg--></span></summary>
     <div id="msglog" class="mono"><!--SERVER:msglog--></div>
   </details>
+  <button type="button" class="ver" id="verbtn" title="What is new?" aria-haspopup="dialog">v<!--SERVER:version--></button>
 </footer>
+
+<dialog id="changelog" aria-labelledby="changelog-title">
+  <div class="dlghead"><h2 id="changelog-title">Changelog</h2>
+    <a href="https://github.com/handmade0octopus/ms43x-ve-auto-tuner/releases" target="_blank" rel="noopener">Releases on GitHub</a>
+    <button type="button" class="x" id="changelog-close" aria-label="Close">✕</button></div>
+  <div class="dlgbody"><!--SERVER:changelog--></div>
+</dialog>
 
 <button id="refreshbtn" hidden data-on:click="@post('/api/refresh')"></button>
 <div id="toasts" role="alert"></div>
@@ -236,7 +244,7 @@ document.addEventListener('click', function (e) {
 });
 // O overview, A all tables, 1–8 single table, arrows for previous / next
 document.addEventListener('keydown', function (e) {
-  if (e.ctrlKey || e.metaKey || e.altKey || /^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName)) return;
+  if ($id('changelog').open || e.ctrlKey || e.metaKey || e.altKey || /^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName)) return;
   var btn = null, k = e.key.toLowerCase();
   if (k === 'o') btn = $id('tab-ov');
   else if (k === 'a') btn = $id('tab-all');
@@ -247,6 +255,13 @@ document.addEventListener('keydown', function (e) {
   }
   if (btn) { e.preventDefault(); btn.click(); }
 });
+// changelog behind the version number; Esc closes it by itself
+(function () {
+  var dlg = $id('changelog');
+  $id('verbtn').addEventListener('click', function () { dlg.showModal(); dlg.querySelector('.dlgbody').scrollTop = 0; });
+  $id('changelog-close').addEventListener('click', function () { dlg.close(); });
+  dlg.addEventListener('click', function (e) { if (e.target === dlg) dlg.close(); });   // backdrop
+})();
 // keep the newest log line in view
 (function () {
   var log = $id('msglog');

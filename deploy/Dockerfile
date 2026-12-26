@@ -12,7 +12,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY core/ core/
 COPY web/ web/
 COPY firmware/ firmware/
-COPY server.py .
+COPY server.py CHANGELOG.md ./
 
 # Web mode: per-browser RAM sessions, browser uploads/downloads, no dialogs.
 ENV VE_WEB=1 \

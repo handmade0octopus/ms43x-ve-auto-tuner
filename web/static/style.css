@@ -276,11 +276,29 @@ table.ve tbody tr:hover th { color: #fff; background: #36404d; }
 table.ve td:hover { box-shadow: inset 0 0 0 2px #fff; }
 
 /* ---- footer log ---- */
-footer { background: var(--panel); border-top: 1px solid var(--border); }
-footer summary { display: flex; gap: 12px; align-items: center; padding: 6px 14px; cursor: pointer; font-size: 12.5px; list-style: none; }
+footer { position: relative; background: var(--panel); border-top: 1px solid var(--border); }
+footer summary { display: flex; gap: 12px; align-items: center; padding: 6px 78px 6px 14px; cursor: pointer; font-size: 12.5px; list-style: none; }
 footer summary:hover { background: var(--panel2); }
 #lastmsg { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #msglog { max-height: 200px; overflow-y: auto; padding: 4px 14px 10px; font-size: 12.5px; color: var(--dim); overflow-wrap: anywhere; }
+
+.ver { position: absolute; top: 4px; right: 8px; background: none; border: none; border-radius: 4px; padding: 2px 6px; color: var(--dim); font-size: 12.5px; cursor: pointer; }
+.ver:hover { color: var(--text); background: var(--border); }
+
+/* ---- changelog ---- */
+dialog { width: min(720px, calc(100vw - 24px)); max-height: min(760px, calc(100vh - 48px)); padding: 0; background: var(--panel); color: var(--text); border: 1px solid var(--border2); border-radius: 10px; box-shadow: 0 12px 48px #000c; }
+dialog[open] { display: flex; flex-direction: column; }
+dialog::backdrop { background: #0c0f13b8; }
+.dlghead { display: flex; align-items: center; gap: 14px; padding: 12px 12px 12px 20px; border-bottom: 1px solid var(--border); }
+.dlghead h2 { font-size: 17px; font-weight: 600; }
+.dlghead a { margin-left: auto; font-size: 13px; }
+.dlgbody { overflow-y: auto; padding: 0 20px 18px; overflow-wrap: anywhere; }
+.dlgbody h3 { font-size: 16px; margin: 20px 0 6px; }
+.dlgbody h3:not(:first-child) { border-top: 1px solid var(--border); padding-top: 18px; }
+.dlgbody h4 { font-size: 13px; margin: 12px 0 4px; color: var(--dim); }
+.dlgbody ul { margin: 0; padding-left: 18px; }
+.dlgbody li { margin: 4px 0; }
+.dlgbody code { font: 12.5px var(--mono); background: var(--panel2); padding: 0 4px; border-radius: 3px; }
 
 /* ---- floating ---- */
 #toasts { position: fixed; right: 16px; bottom: 44px; z-index: 80; display: flex; flex-direction: column; gap: 8px; width: min(420px, calc(100vw - 32px)); pointer-events: none; }

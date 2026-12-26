@@ -21,6 +21,7 @@ core/xdl.py      TunerPro XDL v3 decoder (Logeditor MS43X layout only)
 core/samples.py  per-log signal conditioning: time base, lambda, delay, bank merge
 core/tuner.py    3D-histogram tuner: binning, correction modes, apply, write_binary
 core/robustio.py  retry-hardened file IO (Windows AV/indexer locks)
+CHANGELOG.md     release notes, also shown in the app
 firmware/        official definitions + stock binaries, gzipped, with SHA256SUMS
 web/index.html   single-page UI (server-rendered markers + Datastar attributes)
 web/static/      style.css, vendored datastar.js (v1.0.4 — do not upgrade casually)
@@ -137,7 +138,10 @@ ROMs/logs. Every bug fix gets a test there. Further manual checks:
 - Windows exe: `build.bat` (PyInstaller onefile, packs `web/` and `firmware/`, collects
   uvicorn + webview submodules). Kill running `MS43XVEAutoTuner` processes
   before rebuilding (file locks).
+- `VE_PUBLIC_URL` (from `deploy/.env`) makes an instance public: indexable, sitemap, link preview
+  with `web/static/preview.png`. Without it every page is `noindex`.
 - Docker: `deploy/build-container.sh|bat` (build + run on :8080).
-- Releases: set `APP_VERSION` in server.py, push the matching `v*` tag — the GitHub
+- Releases: set `APP_VERSION` in server.py, add its section on top of `CHANGELOG.md` (shown in
+  the app and used as the release notes; only the Markdown `changelog_frag()` knows), push the matching `v*` tag — the GitHub
   workflow tests, builds and smoke-tests the exe and attaches it to the release.
   `APP_VERSION` is also the cache buster of the static files behind the CDN. Keep release notes honest about what changed.

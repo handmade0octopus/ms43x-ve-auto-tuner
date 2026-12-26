@@ -286,3 +286,28 @@ def test_web_mode_never_reads_server_paths(browser, tmp_path):
     browser.post('/api/logs/add', logPath=str(f))
     browser.post('/api/xdf', xdfPath=str(f))
     assert not browser.state.logs and 'secret' not in ''.join(browser.state.messages)
+
+
+# ---- changelog, search engines and link previews --------------------------
+def test_changelog_starts_with_this_version(browser):
+    page = browser.http.get('/').text
+    log = page.split('<div class="dlgbody">')[1].split('</dialog>')[0]
+    assert re.search(r'<h3>v([\d.]+)', log).group(1) == server.APP_VERSION
+    assert log.count('<ul>') == log.count('</ul>') and '**' not in log and '](' not in log and '`' not in log
+
+
+def test_private_instances_stay_unlisted(browser):
+    assert 'content="noindex"' in browser.http.get('/').text
+    assert 'Disallow: /\n' in browser.http.get('/robots.txt').text
+    assert browser.http.get('/sitemap.xml').status_code == 404
+
+
+def test_public_instance_has_preview_and_sitemap(browser, monkeypatch):
+    monkeypatch.setattr(server, 'PUBLIC_URL', 'https://example.org')
+    page = browser.http.get('/').text
+    assert 'noindex' not in page and '<link rel="canonical" href="https://example.org/">' in page
+    image = re.search(r'og:image" content="https://example.org([^"]+)"', page).group(1)
+    data = browser.http.get(image).content
+    assert data[:4] == b'\x89PNG' and [int.from_bytes(data[i:i + 4], 'big') for i in (16, 20)] == [1200, 630]
+    assert 'Sitemap: https://example.org/sitemap.xml' in browser.http.get('/robots.txt').text
+    assert '<loc>https://example.org/</loc>' in browser.http.get('/sitemap.xml').text

@@ -101,6 +101,10 @@ disk at all** — every browser session lives in RAM only, so your ROM and logs
 never touch the server's filesystem. Point more browsers at the same server and
 each gets its own isolated session.
 
+An instance is hidden from search engines by default. To run a public one, put its
+address into `deploy/.env` as `VE_PUBLIC_URL=https://…`; that also enables the preview
+of shared links.
+
 ## Workflow
 
 1. Read your ROM with [MS4x Flasher](https://www.ms4x.net/index.php?title=MS4x_Flasher).

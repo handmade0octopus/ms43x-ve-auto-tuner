@@ -7,6 +7,9 @@ services:
     container_name: ms43x-ve-auto-tuner
     restart: unless-stopped
     read_only: true
+    environment:
+      # https address of a public instance (deploy/.env): link previews + search engines
+      VE_PUBLIC_URL: ${VE_PUBLIC_URL:-}
     # parsed logs live in RAM; the app keeps itself below VE_MAX_TOTAL_MB (1024)
     mem_limit: 2g
     tmpfs:

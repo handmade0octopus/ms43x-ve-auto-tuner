@@ -25,7 +25,7 @@ jobs:
       - name: Build standalone exe
         run: >
           python -m PyInstaller --onefile --noconsole server.py -i icon.ico
-          -n MS43XVEAutoTuner --add-data "web;web" --add-data "firmware;firmware"
+          -n MS43XVEAutoTuner --add-data "web;web" --add-data "firmware;firmware" --add-data "CHANGELOG.md;."
           --collect-submodules uvicorn --collect-submodules webview
       - name: Smoke-test the exe
         shell: pwsh
@@ -37,7 +37,7 @@ jobs:
             try {
               $h = Invoke-RestMethod http://127.0.0.1:8123/healthz
               $page = Invoke-WebRequest http://127.0.0.1:8123/
-              if ($h.status -eq 'ok' -and $page.Content -match 'MS43X002 \(built in\)') { $ok = $true; break }
+              if ($h.status -eq 'ok' -and $page.Content -match 'MS43X002 \(built in\)' -and $page.Content -match '<h3>v') { $ok = $true; break }
             } catch { Start-Sleep 1 }
           }
           Stop-Process -Id $p.Id -Force
@@ -45,9 +45,16 @@ jobs:
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and "v$($h.version)" -ne $env:GITHUB_REF_NAME) {
             throw "APP_VERSION $($h.version) does not match the tag $env:GITHUB_REF_NAME"
           }
+      - name: Release notes from the changelog
+        shell: python
+        run: |
+          import re
+          text = open('CHANGELOG.md', encoding='utf-8').read()
+          body = re.split(r'^## .*$', text, flags=re.M)[1].strip()
+          open('notes.md', 'w', encoding='utf-8').write(body + '\n')
       - name: Attach to release
         if: github.ref_type == 'tag'
         uses: softprops/action-gh-release@v2
         with:
           files: dist/MS43XVEAutoTuner.exe
-          generate_release_notes: true
+          body_path: notes.md
