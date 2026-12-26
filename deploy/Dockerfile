@@ -11,6 +11,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY core/ core/
 COPY web/ web/
+COPY firmware/ firmware/
 COPY server.py .
 
 # Web mode: per-browser RAM sessions, browser uploads/downloads, no dialogs.

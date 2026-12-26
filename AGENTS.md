@@ -7,7 +7,8 @@ frontend; ships as a Windows exe, runs from source, or as a Docker container.
 
 Never commit ROMs, XDFs, datalogs, real file paths or personal/operational
 notes — the repo must stay free of anything that ties it to a specific
-person, car or server.
+person, car or server. The only exception are the unmodified official MS43X files in
+`firmware/` (GPL-3.0, see its README).
 
 ## Layout
 
@@ -15,10 +16,12 @@ person, car or server.
 server.py        FastAPI app: state, endpoints, HTML fragments, modes, entry point
 core/xdf.py      XDF parsing, VE-table-family discovery, shared-axis resolution
 core/logs.py     CSV log parsing, channel auto-guessing, MAP scale guess
+core/firmware.py bundled MS43X versions, recognising a file, moving a tune between versions
 core/xdl.py      TunerPro XDL v3 decoder (Logeditor MS43X layout only)
 core/samples.py  per-log signal conditioning: time base, lambda, delay, bank merge
 core/tuner.py    3D-histogram tuner: binning, correction modes, apply, write_binary
 core/robustio.py  retry-hardened file IO (Windows AV/indexer locks)
+firmware/        official definitions + stock binaries, gzipped, with SHA256SUMS
 web/index.html   single-page UI (server-rendered markers + Datastar attributes)
 web/static/      style.css, vendored datastar.js (v1.0.4 — do not upgrade casually)
 tests/           pytest suite on synthetic ROM / XDF / logs (conftest.py builds them)
@@ -99,6 +102,23 @@ legacy/          superseded PyQt desktop version, kept for reference only
 - Seeded default rule is `accelerator pedal (%) > 1` (throttle-on samples);
   `rules_seed_ver` v2 migrates old v1 `<`-defaults in desktop state.
 
+## Firmware versions and transfer (`core/firmware.py`)
+
+- `STATE.builtin` names the bundled definition in use, `None` = the user's own XDF. It
+  follows the version string of a newly loaded binary, never a choice made by hand.
+  The parsed definitions are shared by all sessions: read-only.
+- A default definition is not "data": `has_data()` must stay False for new visitors.
+- A transfer starts from the stock binary of the TARGET version and copies item by item.
+  Never copy by address alone: some addresses hold something else in the other version
+  (`FULL_LOAD`). Never copy by title alone either (`WRONG_ADDRESS`).
+- An equation that differs between two definitions can be a corrected definition instead
+  of a changed unit (`ip_ti_add_dly__vb`, `c_*_af_tar*`). Compare the machine code that
+  reads the item and the stock raw values before adding a conversion.
+- 002 compares boost duty cycles as signed words: 0x8000 as `c_bc_pwm_max` makes its
+  limiter return 100% always. Keep converted values at 0x7FFF or below.
+- The version string is not enough: beta builds carry it too. `program_changes()`
+  compares the program code.
+
 ## Testing
 
 `python -X utf8 -m pytest tests` (needs pytest + httpx; runs in web mode, in
@@ -114,7 +134,7 @@ ROMs/logs. Every bug fix gets a test there. Further manual checks:
 
 ## Build & release
 
-- Windows exe: `build.bat` (PyInstaller onefile, packs `web/`, collects
+- Windows exe: `build.bat` (PyInstaller onefile, packs `web/` and `firmware/`, collects
   uvicorn + webview submodules). Kill running `MS43XVEAutoTuner` processes
   before rebuilding (file locks).
 - Docker: `deploy/build-container.sh|bat` (build + run on :8080).

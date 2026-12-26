@@ -25,7 +25,7 @@ jobs:
       - name: Build standalone exe
         run: >
           python -m PyInstaller --onefile --noconsole server.py -i icon.ico
-          -n MS43XVEAutoTuner --add-data "web;web"
+          -n MS43XVEAutoTuner --add-data "web;web" --add-data "firmware;firmware"
           --collect-submodules uvicorn --collect-submodules webview
       - name: Smoke-test the exe
         shell: pwsh
@@ -37,7 +37,7 @@ jobs:
             try {
               $h = Invoke-RestMethod http://127.0.0.1:8123/healthz
               $page = Invoke-WebRequest http://127.0.0.1:8123/
-              if ($h.status -eq 'ok' -and $page.Content -match 'id="analyze"') { $ok = $true; break }
+              if ($h.status -eq 'ok' -and $page.Content -match 'MS43X002 \(built in\)') { $ok = $true; break }
             } catch { Start-Sleep 1 }
           }
           Stop-Process -Id $p.Id -Force

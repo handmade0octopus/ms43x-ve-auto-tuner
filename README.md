@@ -2,7 +2,7 @@
 
 Automatic tuning tool for the **BMW Siemens MS43** ECU running the
 [MS43X custom firmware](https://www.ms4x.net/index.php?title=MS43X_Custom_Firmware)
-in speed-density (MAP) mode. It reads your XDF definition, your ROM binary and
+in speed-density (MAP) mode. It reads your ROM binary and
 CSV or TunerPro XDL datalogs, learns how far every cell of the eight MAP-based VE tables
 (VANOS overlap steps 1–8) is off, and produces a ready-to-flash `.bin`.
 
@@ -25,6 +25,12 @@ This tool only makes sense together with the MS4x community's work:
 
 ## What it does
 
+- **MS43X001 and MS43X002 built in**: both official definitions are included and
+  the right one is selected from the version named in your binary (512K or 64K).
+  Your own XDF can be added to the same dropdown. The official stock binaries are
+  included too.
+- **Move a tune between MS43X001 and MS43X002**, in both directions: see
+  [below](#updating-ms43x001-to-ms43x002).
 - **XDF-driven**: finds the `.ve<N>.` table family + shared RPM/MAP axes in any
   MS43 definition automatically (base offset applied, byte order auto-detected).
 - **3D histogram accumulation**: every log sample is attributed by the *active
@@ -98,7 +104,7 @@ each gets its own isolated session.
 ## Workflow
 
 1. Read your ROM with [MS4x Flasher](https://www.ms4x.net/index.php?title=MS4x_Flasher).
-2. Load XDF → binary → one or more datalogs.
+2. Load your binary → one or more datalogs. The matching definition is selected for you.
 3. Check the auto-detected channel mapping, pick a correction source, tune filters.
 4. **Analyze** → inspect the change maps (red = was lean, blue = was rich).
    Let the tool estimate the wideband delay. Later setting changes apply at once.
@@ -107,6 +113,29 @@ each gets its own isolated session.
    ~3% everywhere you drive. Logs always belong to the binary they were recorded with.
 
 Keyboard: `O` overview, `A` all tables, `1`–`8` single table, `←` `→` previous / next.
+
+## Updating MS43X001 to MS43X002
+
+Load your 512K binary and choose **Update to MS43X002**. The tool starts from the
+stock MS43X002 file of your engine, because the program code differs as well, and
+moves your calibration into it:
+
+- Maps that moved to another address or were renamed are followed. Maps that were
+  split into ron98 and E85 receive your values in the ron98 half.
+- Boost controller duty cycles are converted, since MS43X002 stores them in another
+  unit, and stay just below 100% because its limiter compares signed numbers.
+- The full load thresholds are **not** copied: they are at the same address, but
+  MS43X001 compares air mass and MS43X002 pedal travel.
+- Boot sector, VIN and coding stay those of your file.
+
+Before saving you see what was taken over, converted, left out or is new. Your logs
+stay valid, because the VE tables are byte-identical. Beta versions of MS43X001 are
+recognised by their program code and refused.
+
+Write the **complete** file with the MS4x Flasher, which corrects the checksums. If
+you use boost control, set it up again: MS43X002 calculates it differently. The
+conversion was checked against the definitions and the program code of both versions,
+not on every hardware combination.
 
 ## Safety / no warranty
 
@@ -126,4 +155,5 @@ workflow packages the Windows exe for every `v*` tag.
 
 ## License
 
-[MIT](LICENSE) © sorek.uk
+The files in [`firmware/`](firmware/) belong to the MS43X Custom Firmware and are
+licensed under the GPL-3.0. Everything else: [MIT](LICENSE) © sorek.uk

@@ -37,13 +37,13 @@ from datastar_py.fastapi import DatastarResponse, read_signals
 
 from core import (parse_xdf_data, find_ve_family, resolve_axis, LogFile,
                   guess_channels, guess_map_scale, find_column, Tuner,
-                  read_bytes_robust, write_bytes_robust, CHANNEL_LABELS)
+                  read_bytes_robust, write_bytes_robust, CHANNEL_LABELS, firmware)
 from core.logs import _norm
 from core.samples import (combine_banks, in_cell_scatter, looks_like_lambda,
                           shift_earlier, time_to_seconds)
 
 APP_NAME = "MS43X VE auto-tuner"
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.3.0"
 
 # -----------------------------------------------------------------------------
 # colors (heatmap)
@@ -140,14 +140,16 @@ class AppState:
         self.toasts = []                   # errors not yet shown as pop-ups
         self.alock = asyncio.Lock()        # one state change at a time per session
         # definition / binary
-        self.xdf_path = None
-        self.xdf_base = 0
-        self.xdf_tables = {}
-        self.ve_tables = []
+        self.builtin = firmware.VERSIONS[0]    # bundled definition in use, None = own XDF
+        self.xdf_path = self.builtin
+        self.xdf_base, self.xdf_tables = firmware.definition(self.builtin)
+        self.ve_tables = find_ve_family(self.xdf_tables)
         self.bin_path = None
         self.bin_data = None
         self.bin_mtime = None
-        self.pending_bin = None            # binary that arrived before its XDF
+        self.bin_recent = True             # the binary exists as a file of the user
+        self.pending_bin = None            # binary that needs another definition
+        self.update = None                 # firmware.Transfer waiting to be saved
         self.tuner = Tuner()
         # logs
         self.logs = []                     # list[LogFile]
@@ -278,7 +280,7 @@ class AppState:
         return None
 
     def has_data(self):
-        return bool(self.logs or self.xdf_path or self.bin_data is not None
+        return bool(self.logs or not self.builtin or self.bin_data is not None
                     or self.pending_bin)
 
     def log_bytes(self):
@@ -286,6 +288,7 @@ class AppState:
 
     def mem_bytes(self):
         return (self.log_bytes() + len(self.bin_data or b'')
+                + (len(self.update.data) if self.update else 0)
                 + sum(len(e[1]) for lst in self.mem_files.values() for e in lst))
 
     def log(self, msg):
@@ -415,31 +418,45 @@ def load_xdf(path=None, *, name=None, data=None, mtime=None):
     family = find_ve_family(tables)
     if not family:
         STATE.log(f"!! {base_name} has no MAP-based VE tables (ve_1 … ve_8). "
-                  "Use the MS43X001 definition that matches your firmware.")
+                  "Use a definition of the MS43X firmware.")
         return False
+    STATE.push_recent('xdf', disp)
+    STATE.remember_file('xdf', disp, data, mtime)
+    STATE.log(f"XDF loaded: {base_name} ({len(tables)} tables, "
+              f"base offset 0x{base & 0xFFFFFFFF:X}, {len(family)} VE tables)")
+    _use_definition(disp, base, tables, family)
+    return True
+
+
+def use_builtin(version):
+    """Switch to a bundled definition; load_bin() picks its 64K or 512K layout."""
+    base, tables = firmware.definition(version)
+    STATE.log(f"Definition: {version} (built in)")
+    _use_definition(version, base, tables, find_ve_family(tables), version)
+
+
+def _use_definition(disp, base, tables, family, builtin=None):
+    """Put a definition into use and (re)read the binary with it."""
+    STATE.builtin = builtin
     STATE.xdf_path = disp
     STATE.xdf_base = base
     STATE.xdf_tables = tables
     STATE.ve_tables = family
     _inputs_changed()
-    STATE.push_recent('xdf', disp)
-    STATE.remember_file('xdf', disp, data, mtime)
-    STATE.log(f"XDF loaded: {base_name} ({len(tables)} tables, "
-              f"base offset 0x{base & 0xFFFFFFFF:X}, {len(family)} VE tables)")
-    # (re)read the binary with the new definition
     if STATE.pending_bin:
         pend, STATE.pending_bin = STATE.pending_bin, None
-        load_bin(**pend)
+        load_bin(**pend, match=False)
     elif STATE.bin_data is not None:
         kept = {'path': STATE.bin_path, 'data': STATE.bin_data, 'mtime': STATE.bin_mtime}
         STATE.bin_path = STATE.bin_data = None
         STATE.tuner = Tuner()
-        load_bin(**kept)
-    return True
+        load_bin(**kept, match=False, recent=STATE.bin_recent)
 
 
-def load_bin(path=None, *, name=None, data=None, mtime=None):
-    """Load the binary from disk (desktop) or from in-memory bytes (web)."""
+def load_bin(path=None, *, name=None, data=None, mtime=None, match=True, recent=True):
+    """Load the binary from disk (desktop) or from in-memory bytes (web).
+    match: let a bundled definition follow the version named in the file.
+    recent: False for data that does not exist as a file of the user."""
     disp = name or path
     base_name = os.path.basename(disp)
     if data is None:
@@ -449,36 +466,57 @@ def load_bin(path=None, *, name=None, data=None, mtime=None):
             STATE.log(f"!! Could not read binary: {e}")
             return False
         mtime = _mtime(path)
-    if not STATE.ve_tables:
-        STATE.pending_bin = {'path': path, 'name': name, 'data': data, 'mtime': mtime}
-        STATE.log(f"Binary {base_name} received — it is read as soon as a definition (XDF) is loaded.")
-        return True
-    maxend = max(td.addr + td.nbytes for td in STATE.ve_tables)
-    if maxend > len(data) or min(td.addr for td in STATE.ve_tables) < 0:
-        STATE.log(f"!! {base_name} does not fit this XDF (needs 0x{maxend:X} bytes, has "
-                  f"0x{len(data):X}). Mixed up the 64K and 512K definitions?")
-        return False
+    builtin, base, tables, family = STATE.builtin, STATE.xdf_base, STATE.xdf_tables, STATE.ve_tables
+    if builtin:                            # follow the version and size of the file
+        builtin = match and firmware.version_of(data) or builtin
+        base, tables = firmware.definition(builtin, len(data) == firmware.CAL_SIZE)
+        family = find_ve_family(tables)
+    maxend = max(td.addr + td.nbytes for td in family)
     tuner = Tuner()
     try:
-        tuner.read_tables(data, STATE.ve_tables,
-                          resolve_axis(STATE.ve_tables[0].axes['x'], STATE.xdf_tables),
-                          resolve_axis(STATE.ve_tables[0].axes['y'], STATE.xdf_tables))
+        if maxend > len(data) or min(td.addr for td in family) < 0:
+            raise ValueError(f"needs 0x{maxend:X} bytes, has 0x{len(data):X}. "
+                             "Mixed up the 64K and 512K definitions?")
+        tuner.read_tables(data, family, resolve_axis(family[0].axes['x'], tables),
+                          resolve_axis(family[0].axes['y'], tables))
     except ValueError as e:
-        STATE.log(f"!! Could not use {base_name}: {e}.")
+        if builtin:
+            return _wait_for_definition(path, name, data, mtime)
+        STATE.log(f"!! {base_name} does not fit this XDF: {e}")
         return False
+    if builtin:
+        if builtin != STATE.builtin:
+            STATE.log(f"{base_name} is {builtin} — switched to that definition.")
+        STATE.builtin = STATE.xdf_path = builtin
+        STATE.xdf_base, STATE.xdf_tables, STATE.ve_tables = base, tables, family
     STATE.tuner = tuner
+    STATE.pending_bin = STATE.update = None
+    STATE.bin_recent = recent
     STATE.bin_path = disp
     STATE.bin_data = data
     STATE.bin_mtime = mtime
     if STATE.show_table > len(STATE.ve_tables):
         STATE.show_table = OVERVIEW
     _inputs_changed()
-    STATE.push_recent('bin', disp)
-    STATE.remember_file('bin', disp, data, mtime)
+    if recent:
+        STATE.push_recent('bin', disp)
+        STATE.remember_file('bin', disp, data, mtime)
     t = tuner
     STATE.log(f"Binary loaded: {base_name} ({len(data)//1024} KB, "
               f"{'big' if t.big else 'little'}-endian, MAP {t.map_ax.min():.0f}-{t.map_ax.max():.0f} kPa, "
               f"RPM {t.rpm_ax.min():.0f}-{t.rpm_ax.max():.0f})")
+    return True
+
+
+def _wait_for_definition(path, name, data, mtime):
+    """No bundled definition fits: keep the file until the user adds the right XDF."""
+    base_name = os.path.basename(name or path)
+    if STATE.bin_data is not None:
+        STATE.log(f"!! {base_name} is not an MS43X binary the built-in definitions can read. "
+                  "Add its own XDF first.")
+        return False
+    STATE.pending_bin = {'path': path, 'name': name, 'data': data, 'mtime': mtime}
+    STATE.log(f"!! {base_name} does not fit the built-in definitions. Add its XDF to read it.")
     return True
 
 
@@ -821,6 +859,38 @@ def estimate_delay():
                 f"{curve[0] * 100:.1f}% to {curve[best] * 100:.1f}%.")
 
 
+# ---- moving the calibration to another firmware version ----------------------
+def update_target():
+    """The other firmware version if the loaded binary can be moved there."""
+    version = firmware.version_of(STATE.bin_data or b'')
+    return next((v for v in firmware.VERSIONS if v != version), None) if version else None
+
+
+def make_update():
+    target = update_target()
+    if not target:
+        return
+    try:
+        STATE.update = firmware.transfer(STATE.bin_data, target)
+        STATE.log(f"{STATE.update.copied:,} maps moved from {STATE.update.source} to {target}. "
+                  "Nothing is saved yet.")
+    except firmware.FirmwareError as e:
+        STATE.update = None
+        STATE.log(f"!! {_name_of(STATE.bin_path)} cannot be moved to {target}: {e}.")
+
+
+def _name_of(path):
+    return os.path.basename(path or '')
+
+
+def _update_name():
+    """File name with the version replaced, or the new version appended."""
+    stem = os.path.splitext(_name_of(STATE.bin_path))[0]
+    up = STATE.update
+    name, n = re.subn(r'MS43X00[12]|MS4X00[12]', up.target, stem, flags=re.IGNORECASE)
+    return (name if n else f'{stem}_{up.target}') + '.bin'
+
+
 # ---- protection against applying a log twice --------------------------------
 def reused_logs():
     """Names of loaded logs whose correction is already part of the loaded
@@ -932,7 +1002,7 @@ def badges():
               + int(STATE.corr_mode != 'trim') + sum(1 for r in STATE.rules if r['col'] >= 0))
     mapped = sum(1 for k in CHANNEL_KEYS if STATE.channels.get(k) is not None)
     files = (_base(STATE.bin_path) if STATE.bin_data is not None else
-             'definition only' if STATE.ve_tables else 'binary only' if STATE.pending_bin else 'empty')
+             '<span class="warn">XDF needed</span>' if STATE.pending_bin else 'no binary')
     return {
         'files': files,
         'logs': f'{n} · {sum(lg.rows for lg in STATE.logs):,} rows' if n else 'empty',
@@ -951,21 +1021,67 @@ def _picker(kind, label, cls='btn'):
     return f'<button class="{cls}" {_post("/api/pick/" + ("logs" if kind == "log" else kind))}>{label}</button>'
 
 
+def _definition_key():
+    return STATE.builtin or 'own'
+
+
+def _definition_select():
+    """Bundled definitions first, then the user's own files."""
+    key = _definition_key()
+
+    def opt(val, label, title=''):
+        return (f'<option value="{val}"{" selected" if key == val else ""}'
+                f'{f" title={chr(34)}{esc(title)}{chr(34)}" if title else ""}>{esc(label)}</option>')
+    opts = [opt(v, f'{v} (built in)') for v in firmware.VERSIONS]
+    own = [] if STATE.builtin else [opt('own', _base_raw(STATE.xdf_path), STATE.xdf_path)]
+    own += [opt(f'r{i}', _base_raw(p), p) for i, p in enumerate(STATE.recent.get('xdf', []))
+            if p != STATE.xdf_path]
+    if own:
+        opts.append(f'<optgroup label="Your files">{"".join(own)}</optgroup>')
+    return ('<select aria-label="Definition" data-bind="defSel" '
+            f'data-on:change="@post(\'/api/definition\')">{"".join(opts)}</select>')
+
+
+def _base_raw(path):
+    return os.path.basename(path) or path
+
+
 def filerows_frag():
     """What is loaded, with a button to pick or replace it."""
+    pend = STATE.pending_bin
+    path = STATE.bin_path if STATE.bin_data is not None else pend and (pend['name'] or pend['path'])
+    version = firmware.version_of(STATE.bin_data or b'')
+    if pend:
+        info = '<span class="warn small">does not fit the built-in definitions — add its XDF</span>'
+    else:
+        info = (f'<span class="dim small">{version + " · " if version else ""}'
+                f'{len(STATE.bin_data or b"") // 1024} KB</span>')
+    body = f'<b title="{esc(path)}">{_base(path)}</b>{info}' if path else '<span class="dim">no .bin loaded</span>'
+    rows = [f'<div class="filerow ok"><span class="filekind">Definition</span>'
+            f'<span class="fileinfo">{_definition_select()}</span>{_picker("xdf", "Own XDF…", "btn mini")}</div>',
+            f'<div class="filerow{" ok" if path else ""}"><span class="filekind">Binary</span>'
+            f'<span class="fileinfo">{body}</span>'
+            f'{_picker("bin", "Replace" if path else "Choose…", "btn mini")}</div>']
+    if version and STATE.builtin and version != STATE.builtin:
+        rows.append(f'<div class="warn small">The binary is {version}, but the {STATE.builtin} definition is selected.</div>')
+    target = update_target()
+    if target:
+        newer = target == firmware.VERSIONS[0]
+        rows.append(f'<div class="filerow"><span class="filekind">Firmware</span><span class="fileinfo">{version}</span>'
+                    f'<button class="btn mini{" accent" if newer else ""}" data-indicator:updating '
+                    f'data-attr:disabled="$updating" {_post("/api/update")}>'
+                    f'{"Update" if newer else "Move back"} to {target}…</button></div>')
+    return ''.join(rows)
+
+
+def stock_frag():
+    """Official binaries: load one as the starting point or save it."""
     rows = []
-    for kind, title, path, info in (
-            ('xdf', 'Definition', STATE.xdf_path if STATE.ve_tables else None,
-             f'{len(STATE.ve_tables)} VE tables · base offset 0x{STATE.xdf_base & 0xFFFFFFFF:X}'),
-            ('bin', 'Binary', STATE.bin_path if STATE.bin_data is not None else
-             (STATE.pending_bin or {}).get('name') or (STATE.pending_bin or {}).get('path'),
-             'waiting for a definition' if STATE.pending_bin else
-             f'{len(STATE.bin_data or b"") // 1024} KB · {len(STATE.tuner.tables)} tables read')):
-        body = (f'<b title="{esc(path)}">{_base(path)}</b><span class="dim small">{info}</span>' if path
-                else f'<span class="dim">no .{kind} loaded</span>')
-        rows.append(f'<div class="filerow{" ok" if path else ""}"><span class="filekind">{title}</span>'
-                    f'<span class="fileinfo">{body}</span>'
-                    f'{_picker(kind, "Replace" if path else "Choose…", "btn mini")}</div>')
+    for i, (version, car, _, name) in enumerate(firmware.STOCK):
+        save = (f'<a class="btn mini" href="/api/download/stock/{i}" download>Download</a>' if WEB_MODE else
+                f'<button class="btn mini" {_post(f"/api/save/stock/{i}")}>Save…</button>')
+        rows.append(f'<div class="logrow"><span class="logname" title="{name}">{version} · {car}</span>'
+                    f'<button class="btn mini" {_post(f"/api/stock/{i}")}>Use</button>{save}</div>')
     return ''.join(rows)
 
 
@@ -1110,7 +1226,7 @@ def rules_frag():
 
 def recents_frag():
     out = []
-    for kind, label in (('xdf', 'XDF'), ('bin', 'Binary'), ('log', 'Log')):
+    for kind, label in (('bin', 'Binary'), ('log', 'Log')):
         chips, seen = [], set()
         for i, p in enumerate(STATE.recent.get(kind, [])):
             name = os.path.basename(p) or p
@@ -1366,15 +1482,18 @@ def empty_frag():
     n = len(STATE.logs)
     cards = []
     for num, kind, title, text, done in (
-            (1, 'xdf', 'Definition', 'The MS43X001 XDF file, 512K or 64K to match your binary.',
-             _base(STATE.xdf_path) if STATE.ve_tables else ''),
+            (1, 'xdf', 'Definition', '',
+             f'{STATE.builtin} (built in). ' + (
+                 'Follows the version of your binary.' if STATE.bin_data is None else 'Matches your binary.'
+                 if firmware.version_of(STATE.bin_data) == STATE.builtin else 'Selected by you.')
+             if STATE.builtin else _base(STATE.xdf_path)),
             (2, 'bin', 'Binary', 'The ROM that was on the ECU while logging.',
              _base(STATE.bin_path) if STATE.bin_data is not None else ''),
             (3, 'log', 'Datalogs', 'CSV or TunerPro XDL with RPM, MAP, active VE table, AFR and AFR target.',
              f'{n} log{"s" if n != 1 else ""} · {sum(lg.rows for lg in STATE.logs):,} rows' if n else '')):
         cards.append(f'<div class="start{" done" if done else ""}"><i>{"✓" if done else num}</i><b>{title}</b>'
                      f'<span>{done or text}</span>'
-                     f'{_picker(kind, ("Add more…" if kind == "log" else "Replace…") if done else "Choose file…", "btn" + ("" if done else " accent"))}</div>')
+                     f'{_picker(kind, {"log": "Add more…", "xdf": "Own XDF…"}.get(kind, "Replace…") if done else "Choose file…", "btn" + ("" if done else " accent"))}</div>')
     if STATE.last_error:
         cta = f'<div class="banner bad"><i>!</i><div>{esc(STATE.last_error)}</div></div>'
     elif miss:
@@ -1392,8 +1511,77 @@ def empty_frag():
             f'VE tables and writes a corrected binary.</p><div class="starts">{"".join(cards)}</div>{cta}{privacy}</div>')
 
 
+def update_frag():
+    """Result of moving the calibration to another firmware version."""
+    up = STATE.update
+    newer = up.target == firmware.VERSIONS[0]
+    notes = []
+    if up.limited:
+        names = ', '.join(esc(t) for t, _ in up.limited)
+        notes.append(('bad' if up.boost else 'info',
+                      f'These boost controller maps hold more than 100% duty cycle and were limited to 100%: {names}. '
+                      'That usually is a leftover from a beta version with another scale. '
+                      + ('<b>Boost control is active in your file</b> — check them before you drive.' if up.boost
+                         else 'Boost control is off in your file.')))
+    if up.boost and newer:
+        notes.append(('warn', 'Boost control is active. MS43X002 calculates it differently (P, I and D terms, integrator '
+                              'and limiter were reworked), so the same maps can give another boost pressure. '
+                              'Set it up again from low boost.'))
+    if up.flex:
+        notes.append(('warn', 'A flex fuel sensor is configured. ' + (
+            'MS43X002 has separate E85 maps for acceleration enrichment, wall film and warm-up. They start with the '
+            'stock values, your old maps went to the ron98 half.' if newer else
+            'MS43X001 has only one set of maps for acceleration enrichment, wall film and warm-up. It received '
+            'your ron98 maps, the E85 ones are lost.')))
+    if up.patches:
+        where = ', '.join(f'0x{a:X}' for a, _ in up.patches[:6]) + (' …' if len(up.patches) > 6 else '')
+        notes.append(('warn', f'The program code of your file is patched at {len(up.patches)} places ({where}). '
+                              'Patches belong to one firmware version and were not taken over.'))
+    if up.dropped:
+        full_load = any(t in firmware.FULL_LOAD for t, _ in up.dropped)
+        notes.append(('warn', f'{len(up.dropped)} maps you had changed do not exist in {up.target} and are left out '
+                              '(list below).' + (' Full load detection now uses '
+                              f'{"pedal travel instead of air mass" if newer else "air mass instead of pedal travel"}; '
+                              'the new thresholds have stock values.' if full_load else '')))
+    icon = {'bad': '!', 'warn': '!', 'info': 'i'}
+    notes = ''.join(f'<div class="banner {lvl}"><i>{icon[lvl]}</i><div>{txt}</div></div>' for lvl, txt in notes)
+
+    def names(title, rows, text, is_open=False):
+        if not rows:
+            return ''
+        body = ''.join(f'<li><code>{esc(t)}</code>{f" <span>{esc(d)}</span>" if d else ""}</li>' for t, d in rows)
+        return (f'<details class="panel"{" open" if is_open else ""}><summary>{title} <span class="dim">{len(rows)}</span>'
+                f'</summary><p>{text}</p><ul class="maplist">{body}</ul></details>')
+    lists = (names('Left out', up.dropped, f'Changed in your file, but unknown to {up.target}.', True)
+             + names('Your changes', up.changed, f'Maps that differ from the stock {up.engine} calibration. All of them were taken over.')
+             + names('Converted', up.converted, 'Boost controller duty cycles, stored in another unit. The values stay the same.')
+             + names('Other stock values', up.restocked, f'You never changed these, but {up.target} ships other values. Yours '
+                     'were kept, because injector data, MAF scaling and fuel maps only work together.')
+             + names(f'New in {up.target}', up.new, 'These start with the stock values.'))
+    tiles = ''.join(f'<div class="tile"><b>{v:,}</b><span>{k}</span><small>{sub}</small></div>' for v, k, sub in (
+        (up.copied, 'maps taken over', f'onto the stock {up.engine} file'),
+        (len(up.changed), 'of them changed by you', 'compared with stock'),
+        (len(up.new), 'maps new', 'stock values'),
+        (len(up.dropped), 'changes left out', 'no counterpart')))
+    save = (f'<a class="btn good big" href="/api/download/update" download>Download {up.target} .bin</a>' if WEB_MODE
+            else f'<button class="btn good big" {_post("/api/save/update")}>Save {up.target} .bin…</button>')
+    pending = ('<p class="dim small">The VE corrections of the current analysis are not included. Continue with the new '
+               'file and analyze again — the logs stay valid, because the VE tables are the same.</p>'
+               if changed_cells() else '')
+    return (f'<div class="updatepage"><h1>{up.source} → {up.target}</h1>'
+            f'<p class="dim">Your calibration on the program code of {up.target}. Boot sector, VIN and coding are the '
+            f'ones of your file. Nothing has been saved yet.</p>{notes}<div class="tiles">{tiles}</div>'
+            f'<div class="cta">{save}<button class="btn" {_post("/api/update/use")}>Continue with this file</button>'
+            f'<button class="btn" {_post("/api/update/close")}>Cancel</button></div>{pending}'
+            '<p class="dim small">The program code changes too, so write the <b>complete</b> file (program and calibration). '
+            'Use the MS4x Flasher: it corrects the checksums while writing. Keep a backup of the old file.</p>'
+            f'{lists}</div>')
+
+
 def main_frag():
     """Results: table navigation, view controls and the selected content."""
+    if STATE.update:
+        return update_frag()
     if not STATE.analysis_valid:
         return empty_frag()
     tun = STATE.tuner
@@ -1503,7 +1691,8 @@ def rule_signals():
 def page_signals():
     """Initial signals: a reloaded page has to match the server's state."""
     return {'xdfPath': '', 'binPath': '', 'logPath': '', 'params': STATE.params,
-            'paramSel': _param_key(), 'busy': False, 'estimating': False,
+            'paramSel': _param_key(), 'defSel': _definition_key(),
+            'busy': False, 'estimating': False, 'updating': False,
             **base_signals(), **channel_signals(), **rule_signals()}
 
 
@@ -1524,6 +1713,8 @@ def updates(*groups, **signals):
     """Response that re-renders the given fragment groups plus the status areas.
     Signals go first so that freshly rendered inputs bind to current values."""
     sig = {**base_signals(), **signals}
+    if 'files' in groups:
+        sig['defSel'] = _definition_key()
     if 'logs' in groups:
         sig.update(channel_signals())
     if 'rules' in groups:
@@ -1655,7 +1846,7 @@ def index():
     frags = {'signals': esc(json.dumps(page_signals())), 'version': APP_VERSION,
              'steps': steps_frag(), 'output': output_frag(),
              'pathfiles': path_rows('files'), 'pathlogs': path_rows('logs'),
-             'addlogs': _picker('log', 'Add logs…', 'btn wide'),
+             'addlogs': _picker('log', 'Add logs…', 'btn wide'), 'stock': stock_frag(),
              'msglog': msglog_frag(), 'lastmsg': lastmsg_frag()}
     frags.update({f'b-{k}': v for k, v in badges().items()})
     for group in FRAGMENTS.values():
@@ -1745,12 +1936,64 @@ def get_recents():
     return DatastarResponse([_patch(recents_frag(), '#recents')])
 
 
+@app.post("/api/definition")
+async def api_definition(signals: dict = Depends(read_signals)):
+    """The definition dropdown: a bundled version or one of the user's files."""
+    sig, fixed = _sync(signals)
+    key = str(sig.get('defSel') or '')
+    if key in firmware.VERSIONS:
+        await asyncio.to_thread(use_builtin, key)
+    elif key[:1] == 'r' and key[1:].isdigit():
+        return await _load_recent('xdf', int(key[1:]), fixed)
+    return everything(**fixed)
+
+
+@app.post("/api/stock/{i}")
+async def api_stock(i: int, signals: dict = Depends(read_signals)):
+    _, fixed = _sync(signals)
+    if 0 <= i < len(firmware.STOCK):
+        name = firmware.STOCK[i][3]
+        await asyncio.to_thread(load_bin, name=name, data=firmware.stock_binary(name),
+                                recent=WEB_MODE)
+    return everything(**fixed)
+
+
+@app.post("/api/update")
+async def api_update(signals: dict = Depends(read_signals)):
+    """Prepare the loaded calibration for the other firmware version."""
+    _, fixed = _sync(signals)
+    await asyncio.to_thread(make_update)
+    return updates('main', **fixed)
+
+
+@app.post("/api/update/close")
+async def api_update_close(signals: dict = Depends(read_signals)):
+    _, fixed = _sync(signals)
+    STATE.update = None
+    return updates('main', **fixed)
+
+
+@app.post("/api/update/use")
+async def api_update_use(signals: dict = Depends(read_signals)):
+    """Go on with the moved calibration as the loaded binary. It keeps the age of
+    the original, so logs recorded with that one do not count as outdated."""
+    _, fixed = _sync(signals)
+    if STATE.update:
+        await asyncio.to_thread(load_bin, name=_update_name(), data=STATE.update.data,
+                                mtime=STATE.bin_mtime, recent=WEB_MODE)
+    return everything(**fixed)
+
+
 @app.post("/api/recent/{kind}/{i}")
 async def recent_load(kind: str, i: int, signals: dict = Depends(read_signals)):
     _, fixed = _sync(signals)
+    return await _load_recent(kind, i, fixed)
+
+
+async def _load_recent(kind, i, fixed):
     lst = STATE.recent.get(kind, [])
     if not 0 <= i < len(lst):
-        return updates()
+        return updates('files')
     name = lst[i]
     if WEB_MODE:
         ent = STATE.session_file(kind, name)
@@ -1815,7 +2058,8 @@ async def _load_path_or_nearby(signals, key, extension, selected_path, loader):
 
 @app.post("/api/xdf")
 async def api_xdf(signals: dict = Depends(read_signals)):
-    return await _load_path_or_nearby(signals, 'xdfPath', '.xdf', STATE.xdf_path, load_xdf)
+    return await _load_path_or_nearby(signals, 'xdfPath', '.xdf',
+                                      None if STATE.builtin else STATE.xdf_path, load_xdf)
 
 
 @app.post("/api/bin")
@@ -2091,6 +2335,7 @@ async def api_rule_remove(i: int, signals: dict = Depends(read_signals)):
 @app.post("/api/analyze")
 async def api_analyze(signals: dict = Depends(read_signals)):
     _, fixed = _sync(signals)
+    STATE.update = None
     await asyncio.to_thread(run_analysis)
     return updates('main', **fixed)
 
@@ -2204,6 +2449,28 @@ async def save_bin(signals: dict = Depends(read_signals)):
     return updates()
 
 
+@app.post("/api/save/update")
+async def save_update(signals: dict = Depends(read_signals)):
+    """Native Save As dialog for the moved calibration (desktop app only)."""
+    if WEB_MODE or not STATE.update:
+        return updates()
+    target = await _save_native(STATE.update.data, _update_name())
+    if target:
+        STATE.log(f"{STATE.update.target} binary saved: {target}")
+    return updates()
+
+
+@app.post("/api/save/stock/{i}")
+async def save_stock(i: int, signals: dict = Depends(read_signals)):
+    if WEB_MODE or not 0 <= i < len(firmware.STOCK):
+        return updates()
+    name = firmware.STOCK[i][3]
+    target = await _save_native(firmware.stock_binary(name), name)
+    if target:
+        STATE.log(f"Stock binary saved: {target}")
+    return updates()
+
+
 @app.post("/api/save/report")
 async def save_report(signals: dict = Depends(read_signals)):
     """Native Save As dialog for the CSV change report (desktop app only)."""
@@ -2231,6 +2498,22 @@ def download_bin():
     remember_tune(blob)
     STATE.log(f"Tuned binary downloaded: {_bin_name()}")
     return _download(blob, _bin_name(), 'application/octet-stream')
+
+
+@app.get("/api/download/update")
+def download_update():
+    if not STATE.update:
+        return Response(status_code=404)
+    STATE.log(f"{STATE.update.target} binary downloaded: {_update_name()}")
+    return _download(STATE.update.data, _update_name(), 'application/octet-stream')
+
+
+@app.get("/api/download/stock/{i}")
+def download_stock(i: int):
+    if not 0 <= i < len(firmware.STOCK):
+        return Response(status_code=404)
+    name = firmware.STOCK[i][3]
+    return _download(firmware.stock_binary(name), name, 'application/octet-stream')
 
 
 @app.get("/api/download/report")
