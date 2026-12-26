@@ -33,14 +33,21 @@ This tool only makes sense together with the MS4x community's work:
   the four surrounding MAP × RPM cells.
 - **Correction source** (per sample):
   - *Wideband AFR vs target* — `AFR ÷ AFR target`
-  - *AFR + fuel trims* — **trims priority**: trim ≠ 0 → `1 + trims/100` (the
-    ECU is already compensating and the wideband reads the corrected mixture);
-    trim = 0 → `AFR ÷ target` (open loop — the wideband is the truth)
+  - *AFR × fuel trims* — `AFR ÷ target × (1 + trims/100)`. The wideband reads the
+    mixture after the trims were applied, so the trim is the part of the VE error
+    the ECU already hides and AFR ÷ target the part that is left.
   - *Fuel trims only* — `1 + (STFT + LTFT)/100`, lambda/AFR channels disabled
+- **Wideband handling**: AFR or lambda (detected from the values), any stoich AFR,
+  and compensation of the exhaust transport and sensor delay. The delay can be
+  estimated from the logs. A bank with an implausible reading is left out
+  instead of being averaged in.
 - **Filters**: RPM window, plausible-AFR window, warm-engine coolant threshold,
-  transient slew limiter, plus **arbitrary value rules** — any logged column
-  with an operator (`< ≤ > ≥ = ≠`) and threshold. A seeded default
+  fuel cut, transient slew limiter, plus **arbitrary value rules** — any logged
+  column with an operator (`< ≤ > ≥ = ≠`) and threshold. A seeded default
   `accelerator pedal (%) > 1` keeps only samples with the throttle applied.
+- **Protection against tuning twice**: a log that already shaped the loaded
+  binary is recognised and saving is locked until you confirm. Logs older than
+  the binary file are pointed out.
 - **Per-cell parameter previews**: measured AFR, target, lambda, sample count,
   or **any** logged column (knock, IAT, pedal …) averaged into the grid.
 - **Multiple logs**: add multiple logs — they must share identical
@@ -93,9 +100,13 @@ each gets its own isolated session.
 1. Read your ROM with [MS4x Flasher](https://www.ms4x.net/index.php?title=MS4x_Flasher).
 2. Load XDF → binary → one or more datalogs.
 3. Check the auto-detected channel mapping, pick a correction source, tune filters.
-4. **Analyze** → inspect the Δ% heat maps (red = was lean, blue = was rich).
-5. Iterate: flash, log, re-analyze, until |Δ| < ~3% everywhere you drive.
-6. Save/download the tuned binary, flash it, verify.
+4. **Analyze** → inspect the change maps (red = was lean, blue = was rich).
+   Let the tool estimate the wideband delay. Later setting changes apply at once.
+5. Save/download the tuned binary, flash it, verify.
+6. Iterate with the tuned binary and **new** logs until the average change is below
+   ~3% everywhere you drive. Logs always belong to the binary they were recorded with.
+
+Keyboard: `O` overview, `A` all tables, `1`–`8` single table, `←` `→` previous / next.
 
 ## Safety / no warranty
 

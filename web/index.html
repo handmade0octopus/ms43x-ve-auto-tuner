@@ -4,240 +4,316 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
+<meta name="color-scheme" content="dark">
 <title>MS43X VE auto-tuner</title>
-<link rel="stylesheet" href="/static/style.css">
-<script type="module" src="/static/datastar.js"></script>
+<link rel="icon" href="/static/favicon.ico">
+<link rel="stylesheet" href="/static/style.css?v=<!--SERVER:version-->">
+<script type="module" src="/static/datastar.js?v=<!--SERVER:version-->"></script>
 </head>
-<body data-signals='{"xdfPath":"","binPath":"","logPath":"","params":{"rpmMin":300,"rpmMax":7500,"afrMin":10,"afrMax":19,"useClt":true,"cltMin":60,"useTrans":false,"transRpm":2,"transMap":200,"strength":100,"maxChange":15,"minSamples":5,"smoothing":0,"blend":true,"stoich":14.7},"units":"afr","hasXdf":false,"hasBin":false,"hasLogs":false,"channelsOk":false,"hasAnalysis":false}'>
+<body data-signals="<!--SERVER:signals-->">
 
 <header>
-  <div class="brand"><span class="logo">VE</span> MS43X VE auto-tuner</div>
-  <div id="statusbar" class="pills"><!--SERVER:statusbar--></div>
+  <a class="brand" href="#results"><span class="logo">VE</span><span>MS43X VE auto-tuner</span></a>
+  <nav id="steps" class="steps" aria-label="Progress"><!--SERVER:steps--></nav>
+  <div class="actions">
+    <button class="btn accent" id="analyze" data-on:click="@post('/api/analyze')" data-indicator:busy
+            data-attr:disabled="!$ready || $busy"
+            data-text="$busy ? 'Analyzing…' : ($hasAnalysis ? 'Analyze again' : 'Analyze')">Analyze</button>
+    <!--SERVER:output-->
+  </div>
 </header>
 
 <main>
-  <!-- ================= LEFT: controls ================= -->
-  <aside class="controls">
+  <!-- ================= LEFT: inputs and settings ================= -->
+  <aside class="controls" aria-label="Inputs and settings">
 
-    <section class="card">
-      <h2>1 · Definition &amp; binary</h2>
-      <!--SERVER:xdfrow-->
-      <!--SERVER:binrow-->
-      <div id="definfo" class="dim small"><span class="dim">no definition loaded</span></div>
-    </section>
+    <details class="card" id="sec-files" open>
+      <summary><h2>Definition &amp; binary</h2><span class="badge" id="b-files"><!--SERVER:b-files--></span></summary>
+      <div class="body">
+        <div id="filerows"><!--SERVER:filerows--></div>
+        <!--SERVER:pathfiles-->
+        <details class="sub"><summary>Recent files</summary><div id="recents"><!--SERVER:recents--></div></details>
+      </div>
+    </details>
 
-    <section class="card">
-      <h2>2 · Datalogs</h2>
-      <!--SERVER:logrow-->
-      <div class="small dim">select multiple CSV or XDL logs — all logs must share identical headers</div>
-      <div id="loglist" class="loglist"><!--SERVER:loglist--></div>
-      <div id="chanmap"><!--SERVER:chanmap--></div>
-      <div id="optsrow"><!--SERVER:optsrow--></div>
-      <div class="small dim" style="margin-top:4px">tip: you can also drag &amp; drop CSV / XDL / XDF / BIN files anywhere on this page</div>
-    </section>
+    <details class="card" id="sec-logs" open>
+      <summary><h2>Datalogs</h2><span class="badge" id="b-logs"><!--SERVER:b-logs--></span></summary>
+      <div class="body">
+        <div id="loglist"><!--SERVER:loglist--></div>
+        <!--SERVER:addlogs-->
+        <!--SERVER:pathlogs-->
+      </div>
+    </details>
 
-    <section class="card">
-      <h2>3 · Correction source</h2>
-      <div id="corrmode"><!--SERVER:corrmode--></div>
-      <div class="frow" style="margin-top:8px">
-        <label class="small dim">wideband reads <span class="help" data-help="units">?</span></label>
-        <span class="segrow">
-          <button class="seg mini" id="unit-afr" data-class:active="$units === 'afr'" data-on:click="@post('/api/units/afr')">AFR</button>
-          <button class="seg mini" id="unit-lambda" data-class:active="$units === 'lambda'" data-on:click="@post('/api/units/lambda')">Lambda λ</button>
-        </span>
+    <details class="card" id="sec-channels">
+      <summary><h2>Channel mapping</h2><span class="badge" id="b-channels"><!--SERVER:b-channels--></span></summary>
+      <div class="body">
+        <div id="chanmap"><!--SERVER:chanmap--></div>
+        <div id="mapunit"><!--SERVER:mapunit--></div>
       </div>
-      <div class="frow" data-show="$units === 'lambda'">
-        <label class="small dim">stoich AFR <span class="help" data-help="stoich">?</span></label>
-        <input type="number" step="0.1" min="11" max="20" data-bind="params.stoich" data-on:change="@post('/api/stoich')">
-      </div>
-    </section>
+    </details>
 
-    <section class="card">
-      <h2>4 · Sample filters</h2>
-      <div class="frow">
-        <label class="small">engine speed <span class="help" data-help="rpm">?</span></label>
-        <span class="pair">
-          <input type="number" data-bind="params.rpmMin" data-on:change="@post('/api/params')">
-          <span class="dim">…</span>
-          <input type="number" data-bind="params.rpmMax" data-on:change="@post('/api/params')">
-          <span class="small dim">rpm</span>
-        </span>
+    <details class="card" id="sec-source" open>
+      <summary><h2>Correction source</h2><span class="badge" id="b-source"><!--SERVER:b-source--></span></summary>
+      <div class="body">
+        <div id="corrmode"><!--SERVER:corrmode--></div>
+        <div id="optsrow"><!--SERVER:optsrow--></div>
       </div>
-      <div class="frow">
-        <label class="small">plausible AFR <span class="help" data-help="afrwin">?</span></label>
-        <span class="pair">
-          <input type="number" step="0.5" data-bind="params.afrMin" data-on:change="@post('/api/params')">
-          <span class="dim">…</span>
-          <input type="number" step="0.5" data-bind="params.afrMax" data-on:change="@post('/api/params')">
-          <span class="small dim">AFR</span>
-        </span>
-      </div>
-      <div class="frow">
-        <label class="small">warm engine <span class="help" data-help="clt">?</span></label>
-        <span class="pair">
-          <input type="checkbox" id="useClt" data-bind="params.useClt" data-on:change="@post('/api/params')">
-          <span class="small dim">coolant ≥</span>
-          <input type="number" data-bind="params.cltMin" data-on:change="@post('/api/params')">
-          <span class="small dim">°C</span>
-        </span>
-      </div>
-      <div class="frow">
-        <label class="small">transients <span class="help" data-help="trans">?</span></label>
-        <span class="pair">
-          <input type="checkbox" id="useTrans" data-bind="params.useTrans" data-on:change="@post('/api/params')">
-          <span class="small dim">&gt;</span>
-          <input type="number" step="0.5" data-bind="params.transRpm" data-on:change="@post('/api/params')">
-          <span class="small dim">k rpm/s</span>
-          <input type="number" step="10" data-bind="params.transMap" data-on:change="@post('/api/params')">
-          <span class="small dim">kPa/s</span>
-        </span>
-      </div>
-      <div class="small dim" style="margin-top:8px">extra value rules — keep samples where ALL match
-        <span class="help" data-help="rules">?</span></div>
-      <div id="rulesfrag"><!--SERVER:rulesfrag--></div>
-    </section>
+    </details>
 
-    <section class="card">
-      <h2>5 · Tuning</h2>
-      <div class="frow">
-        <label class="small">strength <span class="help" data-help="strength">?</span></label>
-        <span class="pair">
-          <input type="number" min="5" max="100" data-bind="params.strength" data-on:change="@post('/api/params')">
-          <span class="small dim">%</span>
-        </span>
+    <details class="card" id="sec-filters">
+      <summary><h2>Sample filters</h2><span class="badge" id="b-filters"><!--SERVER:b-filters--></span></summary>
+      <div class="body">
+        <div class="frow">
+          <span>engine speed <span class="help" data-help="rpm"></span></span>
+          <span class="pair">
+            <input type="number" step="100" aria-label="minimum rpm" data-bind="params.rpmMin" data-on:change="@post('/api/params')">
+            <span class="dim">–</span>
+            <input type="number" step="100" aria-label="maximum rpm" data-bind="params.rpmMax" data-on:change="@post('/api/params')">
+            <span class="small dim">rpm</span>
+          </span>
+        </div>
+        <div class="frow">
+          <span>plausible AFR <span class="help" data-help="afrwin"></span></span>
+          <span class="pair">
+            <input type="number" step="0.5" aria-label="minimum AFR" data-bind="params.afrMin" data-on:change="@post('/api/params')">
+            <span class="dim">–</span>
+            <input type="number" step="0.5" aria-label="maximum AFR" data-bind="params.afrMax" data-on:change="@post('/api/params')">
+            <span class="small dim">AFR</span>
+          </span>
+        </div>
+        <div class="frow">
+          <label><input type="checkbox" data-bind="params.useClt" data-on:change="@post('/api/params')"> warm engine <span class="help" data-help="clt"></span></label>
+          <span class="pair"><span class="small dim">≥</span>
+            <input type="number" step="5" aria-label="minimum coolant temperature" data-bind="params.cltMin" data-attr:disabled="!$params.useClt" data-on:change="@post('/api/params')">
+            <span class="small dim">°C coolant</span>
+          </span>
+        </div>
+        <div class="frow">
+          <label><input type="checkbox" data-bind="params.useDfco" data-on:change="@post('/api/params')"> skip fuel cut <span class="help" data-help="inj"></span></label>
+          <span class="pair"><span class="small dim">&lt;</span>
+            <input type="number" step="0.1" aria-label="fuel cut injection time" data-bind="params.injMin" data-attr:disabled="!$params.useDfco" data-on:change="@post('/api/params')">
+            <span class="small dim">ms injection</span>
+          </span>
+        </div>
+        <div class="frow">
+          <label><input type="checkbox" data-bind="params.useTrans" data-on:change="@post('/api/params')"> skip transients <span class="help" data-help="trans"></span></label>
+          <span class="pair"><span class="small dim">&gt;</span>
+            <input type="number" step="0.5" aria-label="rpm slew limit" data-bind="params.transRpm" data-attr:disabled="!$params.useTrans" data-on:change="@post('/api/params')">
+            <span class="small dim">k rpm/s</span>
+          </span>
+        </div>
+        <div class="frow">
+          <span></span>
+          <span class="pair"><span class="small dim">&gt;</span>
+            <input type="number" step="10" aria-label="pressure slew limit" data-bind="params.transMap" data-attr:disabled="!$params.useTrans" data-on:change="@post('/api/params')">
+            <span class="small dim">kPa/s</span>
+          </span>
+        </div>
+        <h3>Keep only samples where <span class="help" data-help="rules"></span></h3>
+        <div id="rulesfrag"><!--SERVER:rulesfrag--></div>
       </div>
-      <div class="frow">
-        <label class="small">max change <span class="help" data-help="maxchg">?</span></label>
-        <span class="pair">
-          <input type="number" step="0.5" data-bind="params.maxChange" data-on:change="@post('/api/params')">
-          <span class="small dim">% per cell</span>
-        </span>
-      </div>
-      <div class="frow">
-        <label class="small">min samples <span class="help" data-help="minsamp">?</span></label>
-        <input type="number" data-bind="params.minSamples" data-on:change="@post('/api/params')">
-      </div>
-      <div class="frow">
-        <label class="small">smoothing <span class="help" data-help="smooth">?</span></label>
-        <span class="pair">
-          <input type="number" step="5" data-bind="params.smoothing" data-on:change="@post('/api/params')">
-          <span class="small dim">%</span>
-        </span>
-      </div>
-      <div class="frow">
-        <label class="small">table blend <span class="help" data-help="blend">?</span></label>
-        <span class="pair">
-          <input type="checkbox" id="blend" data-bind="params.blend" data-on:change="@post('/api/params')">
-          <label for="blend" class="small dim">across adjacent VE tables (VANOS)</label>
-        </span>
-      </div>
-    </section>
+    </details>
 
-    <section class="card">
-      <button class="btn accent wide" data-on:click="@post('/api/analyze')"
-              data-attr:disabled="!($hasXdf && $hasBin && $hasLogs && $channelsOk)">Analyze</button>
-      <div class="row">
-        <button class="btn wide" data-on:click="@post('/api/revert')" data-attr:disabled="!$hasAnalysis">Revert tables</button>
+    <details class="card" id="sec-tuning">
+      <summary><h2>Tuning</h2><span class="badge" id="b-tuning"><!--SERVER:b-tuning--></span></summary>
+      <div class="body">
+        <div class="frow">
+          <span>strength <span class="help" data-help="strength"></span></span>
+          <span class="pair"><input type="number" step="5" min="0" max="100" aria-label="strength" data-bind="params.strength" data-on:change="@post('/api/params')"><span class="small dim">%</span></span>
+        </div>
+        <div class="frow">
+          <span>max change <span class="help" data-help="maxchg"></span></span>
+          <span class="pair"><input type="number" step="1" min="0" max="50" aria-label="maximum change" data-bind="params.maxChange" data-on:change="@post('/api/params')"><span class="small dim">% per cell</span></span>
+        </div>
+        <div class="frow">
+          <span>min samples <span class="help" data-help="minsamp"></span></span>
+          <span class="pair"><input type="number" step="1" min="0.5" aria-label="minimum samples" data-bind="params.minSamples" data-on:change="@post('/api/params')"><span class="small dim">per cell</span></span>
+        </div>
+        <div class="frow">
+          <span>smoothing <span class="help" data-help="smooth"></span></span>
+          <span class="pair"><input type="number" step="5" min="0" max="100" aria-label="smoothing" data-bind="params.smoothing" data-on:change="@post('/api/params')"><span class="small dim">%</span></span>
+        </div>
+        <div class="frow">
+          <label><input type="checkbox" data-bind="params.blend" data-on:change="@post('/api/params')"> blend tables <span class="help" data-help="blend"></span></label>
+          <span class="small dim">between adjacent VE tables</span>
+        </div>
+        <button class="btn mini" data-on:click="@post('/api/revert')" data-attr:disabled="!$hasAnalysis">Revert all tables</button>
       </div>
-      <!--SERVER:outrows-->
-    </section>
-
-    <section class="card">
-      <h2>Recent files</h2>
-      <div id="recents"><!--SERVER:recents--></div>
-    </section>
+    </details>
   </aside>
 
   <!-- ================= RIGHT: results ================= -->
-  <section class="results">
+  <section class="results" id="results" aria-label="Results">
     <div id="main"><!--SERVER:main--></div>
   </section>
 </main>
 
-<footer><div id="msglog" class="mono"><!--SERVER:msglog--></div></footer>
+<footer>
+  <details id="logbox">
+    <summary><span class="dim">Log</span><span id="lastmsg"><!--SERVER:lastmsg--></span><span class="dim ver">v<!--SERVER:version--></span></summary>
+    <div id="msglog" class="mono"><!--SERVER:msglog--></div>
+  </details>
+</footer>
 
-<button id="refreshbtn" class="hidden" data-on:click="@post('/api/refresh')"></button>
-<div id="dropzone" class="hidden"><div>drop CSV · XDL · XDF · BIN files</div></div>
+<button id="refreshbtn" hidden data-on:click="@post('/api/refresh')"></button>
+<div id="toasts" role="alert"></div>
+<div id="tip" role="tooltip" hidden></div>
+<div id="overlay" hidden><div><span id="overlay-text"></span><progress id="overlay-bar" max="100" hidden></progress></div></div>
 
-<!-- hidden file inputs behind the Upload buttons (web mode; also usable on desktop) -->
-<input type="file" id="file-xdf" class="hidden" accept=".xdf">
-<input type="file" id="file-bin" class="hidden" accept=".bin">
-<input type="file" id="file-log" class="hidden" accept=".csv,.xdl" multiple>
+<!-- hidden file inputs behind the upload buttons (web mode; also usable on desktop) -->
+<input type="file" id="file-xdf" class="offscreen" tabindex="-1" aria-hidden="true" accept=".xdf">
+<input type="file" id="file-bin" class="offscreen" tabindex="-1" aria-hidden="true" accept=".bin">
+<input type="file" id="file-log" class="offscreen" tabindex="-1" aria-hidden="true" accept=".csv,.xdl" multiple>
 
 <script>
-// ---- per-control help tooltips (? icons) ----
-var HELP_TEXT = {
-  units: "Unit of the wideband (and AFR target) channels in the log.\nAFR: air-fuel ratio, e.g. 14.7 = stoichiometric.\nLambda: normalized, 1.00 = stoichiometric.\nThe tool converts lambda to AFR internally (lambda × stoich AFR), so filters and targets are always entered in AFR.",
-  stoich: "Stoichiometric AFR of your fuel — used to convert lambda to AFR.\n14.7 for gasoline (E0). E10 ≈ 14.1, E25 ≈ 13.5, E85 ≈ 9.8.",
-  rpm: "Keep only samples inside this engine-speed window.\nUse it to ignore cranking, idle flutter and over-rev spikes that do not represent the cells you are tuning.",
-  afrwin: "Samples whose wideband reading falls outside this window are discarded.\nRemoves sensor artifacts: cold-start rich readings, decel lean spikes and sensor faults. In lambda logs this window is applied after conversion to AFR.",
-  rules: "Keep only samples where ALL of these comparisons are true — e.g. accelerator pedal > 1% keeps only samples where the throttle is actually applied (closed-throttle/idle data does not represent the cells you are tuning).\nNaN/missing values never pass a rule. Rules are combined with the filters above.",
-  inj: "Skips samples with very short injection time — these are deceleration fuel cut (DFCO), where the AFR reading is meaningless because no fuel is actually being injected.",
-  clt: "Skips samples from a cold engine.\nCold enrichment and incomplete combustion skew the measured AFR away from what the VE table predicts, so only properly warmed-up data is used.",
-  trans: "Skips samples taken during rapid throttle/-load changes (tip-in, lift-off).\nDuring transients wall-wetting and manifold filling make steady-state VE invalid. Raise the thresholds to keep more data; lower them for stricter quality.",
-  strength: "How much of the computed correction is applied per pass.\n100% applies the full learned correction at once; 50% applies only half (safer, needs more iterations).",
-  maxchg: "Hard limit on how far any single cell may move in one pass (in %).\nProtects against bad data dragging a cell far away. Typical: 10–15% for the first passes, 5% for cleanup.",
-  minsamp: "Minimum effective sample weight a cell must accumulate before it is modified.\nOne sample contributes at most 1.0 (split between cells when blending). 3–5 gives stable corrections; cells below the threshold are left untouched.",
-  smooth: "Blends each corrected cell slightly with its neighbours.\nReduces speckle from noisy cells, but can smear real local differences. 0 = off; 20–30% for bumpy data.",
-  blend: "The ECU interpolates VE between valve-overlap steps as VANOS moves, so 'active VE table' is fractional (4.3 = 70% table 4 + 30% table 5).\nOn: each sample is split between the two adjacent tables with those weights (recommended — matches real fueling).\nOff: every sample is attributed wholly to the nearest table."
-};
-document.querySelectorAll('.help[data-help]').forEach(function (el) {
-  el.title = HELP_TEXT[el.dataset.help] || '';
-  el.textContent = '?';
-});
+var $id = function (id) { return document.getElementById(id); };
 
-// ---- drag & drop onto the page ----
-(function () {
-  var over = 0;
-  var dz = document.getElementById('dropzone');
-  function show(on) {
-    over = Math.max(0, over + (on ? 1 : -1));
-    dz.classList.toggle('hidden', over === 0);
-  }
-  window.addEventListener('dragover', function (e) {
-    e.preventDefault();
-    if (over === 0) show(true);
-  });
-  window.addEventListener('dragenter', function (e) {
-    e.preventDefault();
-    if (over === 0) show(true);
-    over++;
-  });
-  window.addEventListener('dragleave', function (e) {
-    e.preventDefault();
-    show(false);
-  });
-  window.addEventListener('drop', async function (e) {
-    e.preventDefault();
-    over = 0;
-    dz.classList.add('hidden');
-    var files = Array.from(e.dataTransfer.files || []);
-    if (!files.length) return;
-    var fd = new FormData();
-    files.forEach(function (f) { fd.append('files', f, f.name); });
-    var res = await fetch('/api/upload', { method: 'POST', body: fd });
-    await res.text();
-    // server has loaded everything; refresh all fragments through Datastar
-    document.getElementById('refreshbtn').click();
-  });
-})();
-// ---- Upload buttons (hidden file inputs -> /api/upload) ----
-window.uploadPick = function (kind) {
-  var inp = document.getElementById('file-' + kind);
-  if (inp) inp.click();
+// ---- help texts (? icons) ----
+var HELP_TEXT = {
+  units: "What the wideband channel in the log contains. Detected from the values when a log is loaded.\nAFR: 14.7 is stoichiometric. Lambda: 1.00 is stoichiometric.\nLambda is converted to AFR first, so all filters are entered in AFR.",
+  stoich: "Stoichiometric AFR of your fuel, used to convert between lambda and AFR.\nE0 14.7 · E10 14.1 · E25 13.5 · E85 9.8.\nWith high ethanol content also lower the plausible AFR window.",
+  delay: "Exhaust gas has to travel to the wideband and the sensor needs time to respond. During that time engine speed and load move on, so the reading ends up in the wrong cell.\nThis setting pairs every operating point with the reading that arrives this much later. Typical: 100–350 ms.\nEstimate finds the value at which samples of the same cell agree best.",
+  bank: "Which bank's wideband and fuel trims are used. With both, a bank whose reading is implausible is left out for that sample.",
+  mapunit: "Unit of the manifold pressure channel. Detected from the column name where possible.",
+  rpm: "Keep only samples inside this engine-speed window, for example to ignore cranking.",
+  afrwin: "Readings outside this window are discarded: cold or failed sensors and readings at the end of the sensor range. Each bank is judged on its own.",
+  rules: "Only samples for which ALL comparisons are true are used. Example: accelerator pedal > 1 ignores closed throttle.\nMissing values never pass. A rule follows its column by name when you load a different kind of log.",
+  inj: "During overrun the injectors are off and the wideband only sees air. Samples with an injection time below this limit are skipped. Needs an injection time channel.",
+  clt: "Skips samples from a cold engine, where enrichment and poor combustion hide the real VE error.",
+  trans: "Skips samples while engine speed or pressure change quickly. Wall wetting and manifold filling make them misleading.\nLower limits are stricter. Needs a timestamp channel.",
+  strength: "Share of the calculated correction that is applied. 50% is safer but needs more iterations.",
+  maxchg: "Limit for the change of a single cell in one pass. 10–15% for the first passes, 5% for the last ones.",
+  minsamp: "A cell is only changed once this many samples have accumulated in it. One sample counts 1.0 in total, shared by the cells around it.",
+  smooth: "Mixes the correction of each cell with its neighbours. Reduces noise, but also blurs real differences. 0 = off, 20–30% for noisy data.",
+  blend: "The ECU interpolates between the VE tables as VANOS moves: 4.3 means 70% table 4 and 30% table 5.\nOn: samples are split the same way (recommended). Off: each sample goes to the nearest table."
 };
-document.querySelectorAll('input[type="file"][id^="file-"]').forEach(function (inp) {
-  inp.addEventListener('change', async function () {
+(function () {
+  // delegated, because the server re-renders parts of the page
+  var tip = $id('tip'), pinned = null;
+  function prepare(root) {
+    root.querySelectorAll('.help:not([tabindex])').forEach(function (el) {
+      el.textContent = '?'; el.tabIndex = 0;
+      el.setAttribute('role', 'button'); el.setAttribute('aria-label', 'Help');
+    });
+  }
+  function show(el) {
+    tip.textContent = HELP_TEXT[el.dataset.help] || '';
+    tip.hidden = false;
+    var r = el.getBoundingClientRect(), t = tip.getBoundingClientRect();
+    tip.style.left = Math.max(8, Math.min(r.left - 12, innerWidth - t.width - 8)) + 'px';
+    tip.style.top = (r.bottom + 6 + t.height > innerHeight ? Math.max(8, r.top - t.height - 6) : r.bottom + 6) + 'px';
+  }
+  function hide() { if (!pinned) tip.hidden = true; }
+  var help = function (e) { return e.target.closest && e.target.closest('.help'); };
+  document.addEventListener('mouseover', function (e) { var h = help(e); if (h && !pinned) show(h); });
+  document.addEventListener('mouseout', function (e) { if (help(e)) hide(); });
+  document.addEventListener('focusin', function (e) { var h = help(e); if (h) show(h); });
+  document.addEventListener('focusout', function (e) { if (help(e)) { pinned = null; hide(); } });
+  document.addEventListener('click', function (e) {
+    var h = help(e);
+    if (h) { e.preventDefault(); pinned = pinned === h ? null : h; if (pinned) show(h); else hide(); }
+    else { pinned = null; hide(); }
+  });
+  document.addEventListener('keydown', function (e) { if (e.key === 'Escape') { pinned = null; hide(); } });
+  document.addEventListener('scroll', function () { pinned = null; hide(); }, true);
+  prepare(document);
+  new MutationObserver(function () { prepare(document); }).observe(document.body, { childList: true, subtree: true });
+})();
+
+// ---- navigation ----
+function openSection(id) {
+  var el = $id(id);
+  if (!el) return;
+  if (el.tagName === 'DETAILS') el.open = true;
+  el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+document.addEventListener('click', function (e) {
+  var a = e.target.closest('a[href^="#"]');
+  if (a) { e.preventDefault(); openSection(a.getAttribute('href').slice(1)); }
+});
+// O overview, A all tables, 1–8 single table, arrows for previous / next
+document.addEventListener('keydown', function (e) {
+  if (e.ctrlKey || e.metaKey || e.altKey || /^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName)) return;
+  var btn = null, k = e.key.toLowerCase();
+  if (k === 'o') btn = $id('tab-ov');
+  else if (k === 'a') btn = $id('tab-all');
+  else if (/^[1-9]$/.test(k)) btn = $id('tab' + k);
+  else if (k === 'arrowleft' || k === 'arrowright') {
+    var cur = document.querySelector('.tabnav.active');
+    btn = cur && (k === 'arrowleft' ? cur.previousElementSibling : cur.nextElementSibling);
+  }
+  if (btn) { e.preventDefault(); btn.click(); }
+});
+// keep the newest log line in view
+(function () {
+  var log = $id('msglog');
+  function down() { log.scrollTop = log.scrollHeight; }
+  new MutationObserver(down).observe(log, { childList: true });
+  $id('logbox').addEventListener('toggle', down);
+})();
+
+// ---- uploads: buttons and drag & drop ----
+function toast(msg) {
+  var d = document.createElement('div');
+  d.className = 'toast'; d.textContent = msg;
+  $id('toasts').replaceChildren(d);
+}
+function overlay(text, percent) {
+  $id('overlay').hidden = !text;
+  $id('overlay-text').textContent = text || '';
+  $id('overlay-bar').hidden = percent == null;
+  if (percent != null) $id('overlay-bar').value = percent;
+}
+function upload(files) {
+  if (!files.length) return;
+  var fd = new FormData(), times = {};
+  files.forEach(function (f) { fd.append('files', f, f.name); times[f.name] = f.lastModified; });
+  fd.append('mtimes', JSON.stringify(times));
+  var x = new XMLHttpRequest();
+  x.open('POST', '/api/upload');
+  x.upload.onprogress = function (e) {
+    if (!e.lengthComputable) return;
+    var p = Math.round(100 * e.loaded / e.total);
+    overlay(p < 100 ? 'Uploading…' : 'Reading files…', p < 100 ? p : null);
+  };
+  x.onload = function () {
+    overlay('');
+    if (x.status === 413) toast('Upload is too large. Add the logs one by one.');
+    else if (x.status >= 400) toast('Upload failed (error ' + x.status + ').');
+    $id('refreshbtn').click();      // the server has loaded everything: re-render
+  };
+  x.onerror = function () { overlay(''); toast('Upload failed: no connection to the server.'); };
+  overlay('Uploading…', 0);
+  x.send(fd);
+}
+window.uploadPick = function (kind) { $id('file-' + kind).click(); };
+document.querySelectorAll('input[type="file"]').forEach(function (inp) {
+  inp.addEventListener('change', function () {
     var files = Array.from(inp.files || []);
     inp.value = '';
-    if (!files.length) return;
-    var fd = new FormData();
-    files.forEach(function (f) { fd.append('files', f, f.name); });
-    var res = await fetch('/api/upload', { method: 'POST', body: fd });
-    await res.text();
-    document.getElementById('refreshbtn').click();
+    upload(files);
   });
 });
+(function () {
+  var timer = 0;
+  function isFiles(e) { return e.dataTransfer && Array.from(e.dataTransfer.types).includes('Files'); }
+  // dragover fires continuously; when it stops, the drag has left the window
+  window.addEventListener('dragover', function (e) {
+    if (!isFiles(e)) return;
+    e.preventDefault();
+    overlay('Drop XDF, BIN, CSV or XDL files');
+    clearTimeout(timer);
+    timer = setTimeout(function () { overlay(''); }, 250);
+  });
+  window.addEventListener('drop', function (e) {
+    if (!isFiles(e)) return;
+    e.preventDefault();
+    clearTimeout(timer);
+    overlay('');
+    upload(Array.from(e.dataTransfer.files || []));
+  });
+})();
 </script>
 
 </body>

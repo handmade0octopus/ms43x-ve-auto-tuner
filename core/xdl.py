@@ -55,7 +55,8 @@ def parse_xdl(raw):
 
     count, remainder = divmod(len(raw) - header_size, _FRAME_SIZE)
     if not count or remainder:
-        raise ValueError('Expected complete 73-byte MS43X XDL packets.')
+        raise ValueError('this XDL was recorded with a different ADX layout (expected 73-byte '
+                         'MS43X packets) - export it to CSV in TunerPro and load that instead')
 
     def field(offset, dtype):
         return np.ndarray(count, dtype=dtype, buffer=raw,

@@ -73,7 +73,11 @@ def parse_xdf_data(data):
     bo = root.find('.//BASEOFFSET')
     if bo is not None:
         try:
-            base = int(bo.get('offset'), 0) - int(bo.get('subtract'), 0)
+            # 'subtract' is a flag (the offset is subtracted from the addresses),
+            # not a second number
+            base = int(bo.get('offset'), 0)
+            if int(bo.get('subtract') or '0', 0):
+                base = -base
         except (TypeError, ValueError):
             base = 0
 

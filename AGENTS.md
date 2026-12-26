@@ -15,10 +15,13 @@ person, car or server.
 server.py        FastAPI app: state, endpoints, HTML fragments, modes, entry point
 core/xdf.py      XDF parsing, VE-table-family discovery, shared-axis resolution
 core/logs.py     CSV log parsing, channel auto-guessing, MAP scale guess
+core/xdl.py      TunerPro XDL v3 decoder (Logeditor MS43X layout only)
+core/samples.py  per-log signal conditioning: time base, lambda, delay, bank merge
 core/tuner.py    3D-histogram tuner: binning, correction modes, apply, write_binary
 core/robustio.py  retry-hardened file IO (Windows AV/indexer locks)
 web/index.html   single-page UI (server-rendered markers + Datastar attributes)
 web/static/      style.css, vendored datastar.js (v1.0.4 — do not upgrade casually)
+tests/           pytest suite on synthetic ROM / XDF / logs (conftest.py builds them)
 deploy/          Dockerfile, docker-compose.yml, easy build scripts
 legacy/          superseded PyQt desktop version, kept for reference only
 ```
@@ -34,6 +37,10 @@ legacy/          superseded PyQt desktop version, kept for reference only
   replaces each marker with a server-rendered fragment. The server's `STATE`
   is authoritative; client signals only carry inputs.
 - `data-bind` + `data-on:change` ordering works (bind fires before the post).
+- An existing signal beats a re-rendered `<option selected>`. Fragments with bound
+  inputs must be sent together with their signals, signals first — `updates()`
+  does this per fragment group; add new bound inputs there and to `page_signals()`.
+- Endpoints return `updates('group', …)` / `everything()`, never hand-picked patches.
 - File IO goes through `core/robustio.py` (retries WinError 6/32-style locks).
 - Run Python with UTF-8 (`-X utf8`). Do not write files with PowerShell
   `Set-Content -Encoding UTF8` (BOM + mojibake).
@@ -55,11 +62,18 @@ legacy/          superseded PyQt desktop version, kept for reference only
 
 ## State rules (break these and things fail subtly)
 
+- Only opening `/` or a POST creates a web session. `/healthz`, `/static` and other
+  cookie-less GETs must not: the container health check once pushed every real
+  user out of the LRU within minutes.
+- State-changing POSTs run one at a time per session (`AppState.alock`); heavy work
+  goes through `asyncio.to_thread`.
+- Filter rules belong to a column NAME; indices are re-resolved for every new log
+  layout (`_bind_rules`). An unmatched rule is inactive (`col == -1`) and reported.
 - ALL AppState defaults belong in `AppState.__init__`. Module-level
   `STATE.x = ...` assignments do NOT reach new sessions (they only mutate the
   desktop default instance) — this caused a real bug once.
 - `_sync_channels` only applies client channel overrides when the browser's
-  `channelsLog` fingerprint (rendered inside `chanmap_frag`) matches the hash
+  `channelsLog` fingerprint (sent with the channel signals) matches the hash
   of the current log header. A stale tab must never clobber server-side
   channel detection. Empty/out-of-range values are ignored; `-1` is honored
   (explicit "not available").
@@ -68,10 +82,16 @@ legacy/          superseded PyQt desktop version, kept for reference only
 
 ## Tuning semantics (do not change casually)
 
-- Correction modes: `afr` = AFR/target; `afr+trim` = **trim priority**
-  (trim ≠ 0 → `1+trim/100` is the correction; trim = 0 → AFR/target);
-  `trim` = `1+trim/100` only. `err` (E sums) intentionally stays the pure-AFR
-  error for the parameter views.
+- Correction modes: `afr` = AFR/target; `afr+trim` = AFR/target × (1+trim/100)
+  (the wideband reads the mixture after the trims, so both parts count; the
+  former "trim priority" ignored a remaining lean error); `trim` = `1+trim/100`
+  only. `err` (E sums) intentionally stays the pure-AFR error.
+- Convert units before judging plausibility (lambda → AFR, ms → s), judge every
+  bank on its own before averaging, and never compare samples across two logs.
+- The wideband delay defaults to 0; "Estimate" picks the shift with the smallest
+  spread inside a cell and changes nothing if there is no clear minimum.
+- `ledger` records (log, VE before, VE after) hashes on every save/download; a
+  loaded log found on the ancestry of the loaded VE tables locks saving.
 - The *active VE table* channel is fractional: 4.3 means 70% VE4 + 30% VE5
   (samples split between adjacent tables when `blend_tables` is on).
 - Only VE bytes of the output binary differ from the input — tests assert
@@ -81,9 +101,9 @@ legacy/          superseded PyQt desktop version, kept for reference only
 
 ## Testing
 
-No test fixtures are committed (never commit real ROMs/logs). Local checks:
-- Import server and drive endpoints in-process with a synthetic `samples`
-  dict for `Tuner.analyze` (see dict keys: rpm, mapkpa, avt, afr, target, trim).
+`python -X utf8 -m pytest tests` (needs pytest + httpx; runs in web mode, in
+process). Fixtures are generated in `tests/conftest.py` — never commit real
+ROMs/logs. Every bug fix gets a test there. Further manual checks:
 - Full-flow smoke: run `python server.py --no-ui --web --port 8123` with
   `VE_DATA_DIR` pointed at an empty temp dir, upload XDF+BIN+CSV via
   `/api/upload`, POST `/api/analyze`, GET `/api/download/bin` and diff bytes
@@ -98,5 +118,6 @@ No test fixtures are committed (never commit real ROMs/logs). Local checks:
   uvicorn + webview submodules). Kill running `MS43XVEAutoTuner` processes
   before rebuilding (file locks).
 - Docker: `deploy/build-container.sh|bat` (build + run on :8080).
-- Releases: push a `v*` tag — the GitHub workflow builds the exe and attaches
-  it to the release. Keep release notes honest about what changed.
+- Releases: set `APP_VERSION` in server.py, push the matching `v*` tag — the GitHub
+  workflow tests, builds and smoke-tests the exe and attaches it to the release.
+  `APP_VERSION` is also the cache buster of the static files behind the CDN. Keep release notes honest about what changed.

@@ -7,6 +7,8 @@ services:
     container_name: ms43x-ve-auto-tuner
     restart: unless-stopped
     read_only: true
+    # parsed logs live in RAM; the app keeps itself below VE_MAX_TOTAL_MB (1024)
+    mem_limit: 2g
     tmpfs:
       - /tmp
     # loopback only — Caddy on the host is the only intended client

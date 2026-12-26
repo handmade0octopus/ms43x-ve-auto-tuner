@@ -9,16 +9,18 @@ Build: pyinstaller --onefile server.py -n MS43XVEAutoTuner --add-data "web;web"
 The 8 VE tables are treated as one 3D histogram (VANOS table blend x MAP x RPM);
 log samples are accumulated into it and per-cell corrections derived.
 """
-import io
 import asyncio
 import collections
 import contextvars
 import csv
+import hashlib
+import html
+import io
 import json
+import math
 import os
 import re
 import secrets
-import string
 import sys
 import threading
 import time
@@ -27,26 +29,28 @@ from urllib.parse import quote
 
 import numpy as np
 from fastapi import FastAPI, Depends, Request
-from fastapi.responses import FileResponse, Response, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from datastar_py import ServerSentEventGenerator as SSE
 from datastar_py.fastapi import DatastarResponse, read_signals
 
-from core.logs import _norm
 from core import (parse_xdf_data, find_ve_family, resolve_axis, LogFile,
-                  guess_channels, guess_map_scale, Tuner, read_bytes_robust,
-                  write_bytes_robust)
+                  guess_channels, guess_map_scale, find_column, Tuner,
+                  read_bytes_robust, write_bytes_robust, CHANNEL_LABELS)
+from core.logs import _norm
+from core.samples import (combine_banks, in_cell_scatter, looks_like_lambda,
+                          shift_earlier, time_to_seconds)
 
 APP_NAME = "MS43X VE auto-tuner"
-APP_VERSION = "2.0.0"
+APP_VERSION = "0.2.0"
 
-# ----------------------------------------------------------------------------- 
+# -----------------------------------------------------------------------------
 # colors (heatmap)
-# ----------------------------------------------------------------------------- 
+# -----------------------------------------------------------------------------
 HEAT_LEAN = (0xd2, 0x4b, 0x3e)     # needs more fuel (was lean)
 HEAT_RICH = (0x38, 0x8d, 0xdb)     # needs less fuel (was rich)
-HEAT_NONE = (0x21, 0x25, 0x2b)
+HEAT_NONE = (0x1b, 0x20, 0x28)
 HEAT_COUNT = (0x2e, 0xa0, 0x43)
 
 
@@ -62,7 +66,7 @@ def heat_bg(delta, vmax):
         return HEAT_NONE
     t = min(1.0, abs(delta) / max(vmax, 1e-9))
     tgt = HEAT_LEAN if delta > 0 else HEAT_RICH
-    return lerp(HEAT_NONE, tgt, 0.55 + 0.45 * t)
+    return lerp(HEAT_NONE, tgt, 0.45 + 0.55 * t)
 
 
 def css(c):
@@ -70,18 +74,28 @@ def css(c):
 
 
 def esc(s):
-    import html
     return html.escape(str(s), quote=True)
 
 
 VIEW_MODES = ['tuned', 'orig', 'delta', 'factor', 'samples']
+VIEW_LABELS = ['Tuned VE', 'Original', 'Change %', 'Factor', 'Samples']
+CORR_MODES = ('afr', 'afr+trim', 'trim')
+OVERVIEW, ALL_TABLES = -1, 0           # show_table values; 1..N = one VE table
 
 PARAM_DEFAULTS = {
     'rpmMin': 300, 'rpmMax': 7500, 'afrMin': 10.0, 'afrMax': 19.0,
     'useClt': True, 'cltMin': 60.0,
+    'useDfco': True, 'injMin': 0.5,
     'useTrans': False, 'transRpm': 2.0, 'transMap': 200.0,
+    'afrDelay': 0,
     'strength': 100, 'maxChange': 15.0, 'minSamples': 5.0,
     'smoothing': 0.0, 'blend': True, 'stoich': 14.7,
+}
+PARAM_LIMITS = {
+    'rpmMin': (0, 12000), 'rpmMax': (100, 12000), 'afrMin': (4, 30), 'afrMax': (4, 30),
+    'cltMin': (-40, 150), 'injMin': (0, 10), 'transRpm': (0.1, 100), 'transMap': (1, 10000),
+    'afrDelay': (0, 1500), 'strength': (0, 100), 'maxChange': (0, 50),
+    'minSamples': (0.5, 100000), 'smoothing': (0, 100), 'stoich': (5, 20),
 }
 
 CHANNEL_KEYS = ['rpm', 'map', 'vetable', 'afrtarget', 'afr1', 'afr2',
@@ -91,8 +105,12 @@ CHANNEL_KEYS = ['rpm', 'map', 'vetable', 'afrtarget', 'afr1', 'afr2',
 # files come in through browser uploads / drag & drop and results are
 # downloaded through the browser instead of native Save As dialogs.
 WEB_MODE = bool(os.environ.get('VE_WEB') or '--web' in sys.argv[1:])
+MB = 1024 * 1024
 # total upload size accepted by /api/upload (guard for public deployments)
-MAX_UPLOAD = int(os.environ.get('VE_MAX_UPLOAD_MB', '256')) * 1024 * 1024
+MAX_UPLOAD = int(os.environ.get('VE_MAX_UPLOAD_MB', '256')) * MB
+# web mode memory guards: parsed logs of one session / of all sessions together
+MAX_SESSION_BYTES = int(os.environ.get('VE_MAX_SESSION_MB', '384')) * MB
+MAX_TOTAL_BYTES = int(os.environ.get('VE_MAX_TOTAL_MB', '1024')) * MB
 
 
 def resource_path(rel):
@@ -119,6 +137,8 @@ def state_store_path():
 class AppState:
     def __init__(self):
         self.messages = []
+        self.toasts = []                   # errors not yet shown as pop-ups
+        self.alock = asyncio.Lock()        # one state change at a time per session
         # definition / binary
         self.xdf_path = None
         self.xdf_base = 0
@@ -126,29 +146,34 @@ class AppState:
         self.ve_tables = []
         self.bin_path = None
         self.bin_data = None
+        self.bin_mtime = None
+        self.pending_bin = None            # binary that arrived before its XDF
         self.tuner = Tuner()
         # logs
         self.logs = []                     # list[LogFile]
         self.channels = {}                 # key -> column index or None
         self.map_scale = 100.0
         # analysis
+        self.params = dict(PARAM_DEFAULTS)
         self.analysis_valid = False
-        self.apply_valid = False
+        self.live = False                  # settings changes re-run the analysis
+        self.notes = []                    # [(level, html)] about the last analysis
+        self.delay_info = ''
+        self.delay_auto = False            # afrDelay was estimated, not typed
         # view / session options
-        self.view_mode = 'tuned'
-        self.show_table = 0            # 0 = show all, 1..N = table index+1
+        self.view_mode = 'delta'
+        self.show_table = OVERVIEW
         self.corr_mode = 'afr'         # 'afr' | 'afr+trim' | 'trim'
         self.afr_src = 'avg'           # 'avg' | 'b1' | 'b2'
-        self.units = 'afr'             # wideband/target logged as 'afr' or 'lambda'
-        self.stoich = 14.7             # stoich AFR used to convert lambda -> AFR
+        self.units = 'afr'             # wideband logged as 'afr' or 'lambda'
         self.param_view = None         # None | 'afr' | 'target' | 'lambda' | ('col', idx)
-        self._last_smoothing = 0
-        self._last_min_samples = 5.0
-        self._last_max_change = 15.0
+        # tune history: which log already shaped which binary (hashes only)
+        self.ledger = []                   # [{'log', 've_in', 've_out', 'bin'}]
+        self.reuse_ack = False
         # persistence (desktop only — web sessions keep everything in memory)
         self.store = None if WEB_MODE else state_store_path()
         self.recent = {'xdf': [], 'bin': [], 'log': []}
-        self.mem_files = {'xdf': [], 'bin': [], 'log': []}   # (name, bytes)
+        self.mem_files = {'xdf': [], 'bin': [], 'log': []}   # (name, bytes, mtime)
         self.dirs = {'xdf': '', 'bin': '', 'log': ''}
         self.rules = []                  # custom filter rules
         self.rules_seeded = False
@@ -167,8 +192,7 @@ class AppState:
         if WEB_MODE or not self.store:
             return
         try:
-            with open(self.store, 'r', encoding='utf-8') as f:
-                data = json.load(f)
+            data = json.loads(read_bytes_robust(self.store).decode('utf-8'))
             recent = {}
             for k in ('xdf', 'bin', 'log'):
                 seen, vals = set(), []
@@ -185,9 +209,11 @@ class AppState:
                 recent[k] = vals
             self.recent = recent
             self.dirs = {k: data.get('dirs', {}).get(k, '') for k in ('xdf', 'bin', 'log')}
+            self.ledger = [e for e in data.get('ledger', []) if isinstance(e, dict)
+                           and all(isinstance(e.get(k), str) for k in ('log', 've_in', 've_out'))]
             rules = data.get('rules', [])
             self.rules = [{'col': int(r['col']), 'op': str(r.get('op', '<')),
-                           'value': float(r.get('value', 0))}
+                           'value': float(r.get('value', 0)), 'name': str(r.get('name', ''))}
                           for r in rules
                           if isinstance(r, dict) and 'col' in r]
             self.rules_seeded = bool(data.get('rules_seeded', False))
@@ -199,22 +225,22 @@ class AppState:
                 self.rules = []
                 self.rules_seeded = False
             self.rules_seed_ver = 2
-        except (OSError, ValueError, TypeError, KeyError):
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
             pass
 
     def save_store(self):
         if WEB_MODE or not self.store:
             return
-        try:
-            with open(self.store, 'w', encoding='utf-8') as f:
-                json.dump({'recent': self.recent, 'dirs': self.dirs,
+        blob = json.dumps({'recent': self.recent, 'dirs': self.dirs,
                            'rules': self.rules, 'rules_seeded': self.rules_seeded,
-                           'rules_seed_ver': self.rules_seed_ver},
-                          f, indent=1)
+                           'rules_seed_ver': self.rules_seed_ver,
+                           'ledger': self.ledger[-300:]}, indent=1)
+        try:
+            write_bytes_robust(self.store, blob.encode('utf-8'))
         except OSError:
             pass
 
-    MEM_FILE_BUDGET = 64 * 1024 * 1024     # per-session cap for remembered uploads
+    MEM_FILE_BUDGET = 64 * MB     # per-session cap for remembered uploads
 
     def push_recent(self, kind, name):
         if not WEB_MODE:
@@ -231,33 +257,43 @@ class AppState:
                 self.dirs[kind] = d
             self.save_store()
 
-    def remember_file(self, kind, name, data):
+    def remember_file(self, kind, name, data, mtime=None):
         """Web mode: keep uploaded bytes in RAM so recents work within the session."""
         if not WEB_MODE or not data:
             return
-        mem = self.mem_files.setdefault(kind, [])
-        for i, (n, _) in enumerate(mem):
-            if n == name:
-                del mem[i]
-                break
-        mem.insert(0, (name, data))
+        mem = [e for e in self.mem_files.setdefault(kind, []) if e[0] != name]
+        mem.insert(0, (name, data, mtime))
         kept, total = [], 0
-        for n, d in mem:
-            if total + len(d) <= self.MEM_FILE_BUDGET:
-                kept.append((n, d))
-                total += len(d)
+        for e in mem:
+            if total + len(e[1]) <= self.MEM_FILE_BUDGET:
+                kept.append(e)
+                total += len(e[1])
         self.mem_files[kind] = kept
 
     def session_file(self, kind, name):
-        """Bytes of a file uploaded earlier in this session, or None."""
-        for n, d in self.mem_files.get(kind, []):
+        """(bytes, mtime) of a file uploaded earlier in this session, or None."""
+        for n, d, m in self.mem_files.get(kind, []):
             if n == name:
-                return d
+                return d, m
         return None
+
+    def has_data(self):
+        return bool(self.logs or self.xdf_path or self.bin_data is not None
+                    or self.pending_bin)
+
+    def log_bytes(self):
+        return sum(c.nbytes for lg in self.logs for c in lg.data.values())
+
+    def mem_bytes(self):
+        return (self.log_bytes() + len(self.bin_data or b'')
+                + sum(len(e[1]) for lst in self.mem_files.values() for e in lst))
 
     def log(self, msg):
         self.messages.append(msg)
         del self.messages[:-200]
+        if msg.startswith('!!'):
+            self.toasts.append(msg[2:].strip())
+            del self.toasts[:-4]
 
 
 _DEFAULT_STATE = AppState()
@@ -277,16 +313,6 @@ class _StateProxy:
 
 
 STATE = _StateProxy()
-
-
-def ds(*events):
-    return DatastarResponse([e for e in events])
-
-
-def msg_events(*extra):
-    yield SSE.patch_elements(msglog_frag(), selector='#msglog', mode='inner')
-    for e in extra:
-        yield e
 
 
 # -----------------------------------------------------------------------------
@@ -353,12 +379,28 @@ def pick_files(kind):
     return result
 
 
-# ----------------------------------------------------------------------------- 
+# -----------------------------------------------------------------------------
 # helpers: loading, validation
-# ----------------------------------------------------------------------------- 
-def load_xdf(path=None, *, name=None, data=None):
+# -----------------------------------------------------------------------------
+def _inputs_changed():
+    """Files changed: old results no longer belong to what is loaded."""
+    STATE.analysis_valid = False
+    STATE.live = False
+    STATE.reuse_ack = False
+    STATE.last_error = ''
+
+
+def _mtime(path):
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return None
+
+
+def load_xdf(path=None, *, name=None, data=None, mtime=None):
     """Load the definition from disk (desktop) or from in-memory bytes (web)."""
     disp = name or path
+    base_name = os.path.basename(disp)
     if data is None:
         try:
             data = read_bytes_robust(path)
@@ -368,53 +410,73 @@ def load_xdf(path=None, *, name=None, data=None):
     try:
         base, tables = parse_xdf_data(data)
     except Exception as e:  # noqa: BLE001
-        STATE.log(f"!! Could not parse XDF: {e}")
+        STATE.log(f"!! Could not parse XDF {base_name}: {e}")
+        return False
+    family = find_ve_family(tables)
+    if not family:
+        STATE.log(f"!! {base_name} has no MAP-based VE tables (ve_1 … ve_8). "
+                  "Use the MS43X001 definition that matches your firmware.")
         return False
     STATE.xdf_path = disp
     STATE.xdf_base = base
     STATE.xdf_tables = tables
-    STATE.ve_tables = find_ve_family(tables)
+    STATE.ve_tables = family
+    _inputs_changed()
     STATE.push_recent('xdf', disp)
-    STATE.remember_file('xdf', disp, data)
-    STATE.log(f"XDF loaded: {os.path.basename(disp)} ({len(tables)} tables, "
-              f"base offset 0x{base:X}, {len(STATE.ve_tables)} VE tables)")
-    if STATE.bin_path:
-        if WEB_MODE and STATE.bin_data is not None:
-            load_bin(name=os.path.basename(STATE.bin_path), data=STATE.bin_data)
-        elif not WEB_MODE:
-            load_bin(STATE.bin_path)     # re-read tables with new definition
+    STATE.remember_file('xdf', disp, data, mtime)
+    STATE.log(f"XDF loaded: {base_name} ({len(tables)} tables, "
+              f"base offset 0x{base & 0xFFFFFFFF:X}, {len(family)} VE tables)")
+    # (re)read the binary with the new definition
+    if STATE.pending_bin:
+        pend, STATE.pending_bin = STATE.pending_bin, None
+        load_bin(**pend)
+    elif STATE.bin_data is not None:
+        kept = {'path': STATE.bin_path, 'data': STATE.bin_data, 'mtime': STATE.bin_mtime}
+        STATE.bin_path = STATE.bin_data = None
+        STATE.tuner = Tuner()
+        load_bin(**kept)
     return True
 
 
-def load_bin(path=None, *, name=None, data=None):
+def load_bin(path=None, *, name=None, data=None, mtime=None):
     """Load the binary from disk (desktop) or from in-memory bytes (web)."""
-    if not STATE.ve_tables:
-        STATE.log("!! Load an XDF with VE tables first.")
-        return False
     disp = name or path
+    base_name = os.path.basename(disp)
     if data is None:
         try:
             data = read_bytes_robust(path)
         except OSError as e:
             STATE.log(f"!! Could not read binary: {e}")
             return False
+        mtime = _mtime(path)
+    if not STATE.ve_tables:
+        STATE.pending_bin = {'path': path, 'name': name, 'data': data, 'mtime': mtime}
+        STATE.log(f"Binary {base_name} received — it is read as soon as a definition (XDF) is loaded.")
+        return True
     maxend = max(td.addr + td.nbytes for td in STATE.ve_tables)
-    if maxend > len(data):
-        STATE.log(f"!! Binary too small for this XDF (needs 0x{maxend:X}, has 0x{len(data):X}). "
-                  "Wrong XDF (64K vs 512K) or wrong file?")
+    if maxend > len(data) or min(td.addr for td in STATE.ve_tables) < 0:
+        STATE.log(f"!! {base_name} does not fit this XDF (needs 0x{maxend:X} bytes, has "
+                  f"0x{len(data):X}). Mixed up the 64K and 512K definitions?")
         return False
+    tuner = Tuner()
+    try:
+        tuner.read_tables(data, STATE.ve_tables,
+                          resolve_axis(STATE.ve_tables[0].axes['x'], STATE.xdf_tables),
+                          resolve_axis(STATE.ve_tables[0].axes['y'], STATE.xdf_tables))
+    except ValueError as e:
+        STATE.log(f"!! Could not use {base_name}: {e}.")
+        return False
+    STATE.tuner = tuner
     STATE.bin_path = disp
     STATE.bin_data = data
+    STATE.bin_mtime = mtime
+    if STATE.show_table > len(STATE.ve_tables):
+        STATE.show_table = OVERVIEW
+    _inputs_changed()
     STATE.push_recent('bin', disp)
-    STATE.remember_file('bin', disp, data)
-    STATE.tuner = Tuner()
-    xa = resolve_axis(STATE.ve_tables[0].axes['x'], STATE.xdf_tables)
-    ya = resolve_axis(STATE.ve_tables[0].axes['y'], STATE.xdf_tables)
-    STATE.tuner.read_tables(data, STATE.ve_tables, xa, ya)
-    STATE.analysis_valid = False
-    STATE.apply_valid = False
-    t = STATE.tuner
-    STATE.log(f"Binary loaded: {os.path.basename(disp)} ({len(data)//1024} KB, "
+    STATE.remember_file('bin', disp, data, mtime)
+    t = tuner
+    STATE.log(f"Binary loaded: {base_name} ({len(data)//1024} KB, "
               f"{'big' if t.big else 'little'}-endian, MAP {t.map_ax.min():.0f}-{t.map_ax.max():.0f} kPa, "
               f"RPM {t.rpm_ax.min():.0f}-{t.rpm_ax.max():.0f})")
     return True
@@ -422,45 +484,102 @@ def load_bin(path=None, *, name=None, data=None):
 
 def add_log_paths(paths):
     """Desktop: add logs from file paths."""
-    return _add_logs([(p.strip().strip('"'), None) for p in paths if p.strip().strip('"')])
+    paths = [p.strip().strip('"') for p in paths]
+    return _add_logs([(p, None, _mtime(p)) for p in paths if p])
 
 
 def add_log_files(files):
-    """Web: add logs from (name, bytes) pairs — nothing touches disk."""
+    """Web: add logs from (name, bytes, mtime) tuples — nothing touches disk."""
     return _add_logs(list(files))
 
 
 def _add_logs(items):
     added = rejected = 0
-    for disp, data in items:
-        if data is None:
-            if any(lg.path == os.path.abspath(disp) for lg in STATE.logs):
-                continue
-        elif any(lg.path == disp for lg in STATE.logs):
-            continue
+    for disp, data, mtime in items:
+        base_name = os.path.basename(disp)
         lf = LogFile(disp) if data is None else LogFile(None, name=disp, data=data)
+        lf.mtime = mtime
         if lf.error or not lf.rows:
-            STATE.log(f"!! Could not read log {os.path.basename(disp)}: {lf.error or 'no rows'}")
+            STATE.log(f"!! Could not read log {base_name}: {lf.error or 'no data rows'}")
             rejected += 1
             continue
+        if any(lg.digest == lf.digest for lg in STATE.logs):
+            STATE.log(f"{base_name} is already loaded — skipped.")
+            continue
         if STATE.logs and not STATE.logs[0].header_matches(lf):
-            STATE.log(f"!! Rejected {os.path.basename(disp)}: headers differ from "
+            STATE.log(f"!! Rejected {base_name}: its columns differ from "
                       f"{os.path.basename(STATE.logs[0].path)} — all logs must share identical columns.")
             rejected += 1
             continue
+        if WEB_MODE and STATE.log_bytes() + sum(c.nbytes for c in lf.data.values()) > MAX_SESSION_BYTES:
+            STATE.log(f"!! {base_name} does not fit: a session can hold "
+                      f"{MAX_SESSION_BYTES // MB} MB of log data. Remove a log first.")
+            rejected += 1
+            continue
+        first = not STATE.logs
         STATE.logs.append(lf)
+        if first:
+            _new_log_layout()
         STATE.push_recent('log', disp)
-        STATE.remember_file('log', disp, data or b'')
-        STATE.log(f"Log added: {os.path.basename(disp)} ({lf.rows:,} rows, {len(lf.header)} columns)")
+        STATE.remember_file('log', disp, data or b'', mtime)
+        STATE.log(f"Log added: {base_name} ({lf.rows:,} rows, {len(lf.header)} columns)")
         added += 1
     if added:
-        STATE.channels = guess_channels(STATE.logs[0].header, STATE.logs[0].units)
-        mi = STATE.channels.get('map')
-        STATE.map_scale = guess_map_scale(STATE.logs[0].header, mi, STATE.logs[0].units)
-        STATE.analysis_valid = False
-        STATE.apply_valid = False
-        _seed_rules()
+        _inputs_changed()
     return added, rejected
+
+
+def _new_log_layout():
+    """First log of a set: detect channels and units, re-attach the filter rules.
+    Further logs share its columns, so manual mapping survives adding them."""
+    lg = STATE.logs[0]
+    STATE.channels = guess_channels(lg.header, lg.units)
+    STATE.map_scale = guess_map_scale(lg.header, STATE.channels.get('map'), lg.units)
+    STATE.param_view = None
+    if STATE.delay_auto:                   # estimated for another logger
+        STATE.params['afrDelay'] = 0
+        STATE.delay_auto = False
+    STATE.delay_info = ''
+    _detect_units()
+    _bind_rules()
+    _seed_rules()
+
+
+def _detect_units():
+    """Switch between AFR and lambda according to what the wideband channel holds."""
+    for k in ('afr1', 'afr2'):
+        ci = STATE.channels.get(k)
+        lam = looks_like_lambda(_column_values(ci)) if ci is not None else None
+        if lam is None:
+            continue
+        units = 'lambda' if lam else 'afr'
+        if units != STATE.units:
+            STATE.units = units
+            STATE.log(f"Wideband channel reads {'lambda' if lam else 'AFR'} — unit switched automatically.")
+        return
+
+
+def _bind_rules():
+    """Rules belong to a column NAME. Re-resolve their indices for this log
+    layout, so 'pedal > 1' can never turn into some other column."""
+    header = STATE.logs[0].header
+    for r in STATE.rules:
+        if not r.get('name'):                  # rule stored by an old version
+            if 0 <= r['col'] < len(header):
+                r['name'] = header[r['col']].strip()
+            continue
+        idx = find_column(header, r['name'])
+        if idx is None:
+            r['col'] = -1
+            STATE.log(f"!! Filter rule \"{r['name']} {r['op']} {r['value']:g}\" is inactive: "
+                      "this log has no such column.")
+        else:
+            r['col'] = idx
+
+
+def _new_rule(col, op, value):
+    STATE.rules.append({'col': int(col), 'op': op, 'value': float(value),
+                        'name': STATE.logs[0].header[int(col)].strip()})
 
 
 def _seed_rules():
@@ -469,314 +588,467 @@ def _seed_rules():
     if STATE.rules_seeded or STATE.rules or not STATE.logs:
         return
     STATE.rules_seeded = True
-    from core.logs import _norm
     nh = [_norm(h) for h in STATE.logs[0].header]
     seeds = [('accelerator pedal', '>', 1.0), ('accel pedal', '>', 1.0), ('tps', '>', 0.5)]
     for needle, op, value in seeds:
         idx = next((i for i, n in enumerate(nh) if needle in n), None)
         if idx is not None:
-            STATE.rules.append({'col': idx, 'op': op, 'value': value})
+            _new_rule(idx, op, value)
             STATE.log(f"Default filter rule: {STATE.logs[0].header[idx].strip()} {op} {value} "
                       "(keep only throttle-on samples — edit in Sample filters)")
             break
     STATE.save_store()
 
 
-def channels_ok(corr_mode):
+def missing_channels():
+    """Human-readable list of what the current correction mode still needs."""
     ch = STATE.channels
-    need = ('rpm', 'map', 'vetable')
-    if not all(ch.get(k) is not None for k in need):
-        return False
-    if corr_mode in ('afr', 'afr+trim'):
+    out = [CHANNEL_LABELS[k].rstrip(' *') for k in ('rpm', 'map', 'vetable')
+           if ch.get(k) is None]
+    if STATE.corr_mode in ('afr', 'afr+trim'):
         if ch.get('afrtarget') is None:
-            return False
+            out.append(CHANNEL_LABELS['afrtarget'].rstrip(' *'))
         if ch.get('afr1') is None and ch.get('afr2') is None:
-            return False
-    else:   # trim-only: lambda disabled
-        if not any(ch.get(k) is not None for k in ('stft1', 'stft2', 'ltft1', 'ltft2')):
-            return False
-    return True
+            out.append('Wideband AFR (either bank)')
+    elif all(ch.get(k) is None for k in ('stft1', 'stft2', 'ltft1', 'ltft2')):
+        out.append('Fuel trims (STFT or LTFT)')
+    return out
 
 
-def gather_samples(corr_mode, afr_src):
-    n = sum(lg.rows for lg in STATE.logs)
-    out = {k: np.empty(n) for k in ('rpm', 'mapkpa', 'avt')}
-    optional = {k: np.full(n, np.nan) for k in ('inj', 'clt', 'time', 'afr', 'target', 'trim')}
+def channels_ok():
+    return bool(STATE.logs) and not missing_channels()
+
+
+def ready():
+    return bool(STATE.ve_tables) and STATE.bin_data is not None and channels_ok()
+
+
+def _column_values(idx):
+    """Concatenated raw values of log column idx across all logs."""
+    parts = [lg.data[idx] for lg in STATE.logs if idx in lg.data]
+    return np.concatenate(parts) if parts else None
+
+
+def _to_afr(values, force=None):
+    """Convert to AFR; force=None decides by the values themselves."""
+    lam = looks_like_lambda(values) if force is None else force
+    return values * STATE.params['stoich'] if lam else values
+
+
+def gather_samples(p, delay_s=None):
+    """Per-sample arrays for the tuner from all logs: AFR units, seconds, kPa.
+    Conditioning happens log by log so nothing crosses a file boundary."""
+    delay_s = p['afr_delay'] / 1000.0 if delay_s is None else delay_s
     ch = STATE.channels
-    pos = 0
+    head = STATE.logs[0]
+    use_afr = p['corr_mode'] in ('afr', 'afr+trim')
+    banks = {'b1': ('1',), 'b2': ('2',)}.get(STATE.afr_src, ('1', '2'))
 
-    def banktrim(lg, r):
-        banks = []
-        for st, lt in (('stft1', 'ltft1'), ('stft2', 'ltft2')):
-            parts = []
-            for kk in (st, lt):
-                ci = ch.get(kk)
-                if ci is None:
-                    continue
-                arr = lg.col(ci)
-                if arr is not None:
-                    parts.append(np.nan_to_num(arr[:r]))
-            if parts:
-                banks.append(sum(parts))
-        if not banks:
-            return None
-        return np.mean(np.vstack(banks), axis=0)
+    def pick(keys):
+        """Selected bank(s); fall back to the other one if it was not logged."""
+        if any(ch.get(k + b) is not None for k in keys for b in banks):
+            return banks
+        return ('1', '2')
+    banks = pick(('afr',)) if use_afr else pick(('stft', 'ltft'))
 
-    for lg in STATE.logs:
-        r = lg.rows
-        sl = slice(pos, pos + r)
-        pos += r
-        for dst, key in (('rpm', 'rpm'), ('mapkpa', 'map'), ('avt', 'vetable')):
+    target_lambda = None
+    if use_afr:
+        target_lambda = looks_like_lambda(_column_values(ch['afrtarget']))
+    ti = ch.get('time')
+    parts = collections.defaultdict(list)
+    for lid, lg in enumerate(STATE.logs):
+        nan = np.full(lg.rows, np.nan)
+
+        def col(key):
             ci = ch.get(key)
-            arr = lg.col(ci) if ci is not None else None
-            if arr is None or len(arr) != r:
-                return None, f"Column missing in {os.path.basename(lg.path)}"
-            out[dst][sl] = arr[:r]
-        out['mapkpa'][sl] *= STATE.map_scale
-
-        bt = banktrim(lg, r)
-        if bt is not None:
-            optional['trim'][sl] = bt
-
-        if corr_mode in ('afr', 'afr+trim'):
-            ci = ch.get('afrtarget')
-            arr = lg.col(ci) if ci is not None else None
-            if arr is None or len(arr) != r:
-                return None, "AFR target column missing"
-            optional['target'][sl] = arr[:r]
-            a1 = a2 = None
-            ci = ch.get('afr1')
-            if ci is not None:
-                a1 = lg.col(ci)
-                if a1 is not None:
-                    a1 = np.where((a1[:r] > 5) & (a1[:r] < 25), a1[:r], np.nan)
-            ci = ch.get('afr2')
-            if ci is not None:
-                a2 = lg.col(ci)
-                if a2 is not None:
-                    a2 = np.where((a2[:r] > 5) & (a2[:r] < 25), a2[:r], np.nan)
-            if afr_src == 'b1':
-                afr = a1 if a1 is not None else a2
-            elif afr_src == 'b2':
-                afr = a2 if a2 is not None else a1
-            else:
-                stack = [a for a in (a1, a2) if a is not None]
-                if not stack:
-                    return None, "No wideband AFR channel available"
-                if len(stack) == 2:
-                    with np.errstate(invalid='ignore'):
-                        afr = np.nanmean(np.vstack(stack), axis=0)
-                else:
-                    afr = stack[0]
-            if afr is None:
-                return None, "No wideband AFR channel available"
-            optional['afr'][sl] = afr
-
-        for dst, key in (('inj', 'inj'), ('clt', 'clt'), ('time', 'time')):
-            ci = ch.get(key)
-            arr = lg.col(ci) if ci is not None else None
-            if arr is not None:
-                optional[dst][sl] = arr[:r]
-
-    out.update(optional)
-    tr = out.get('trim')
-    if tr is not None and np.allclose(tr, 0):
-        out['trim'] = None
-    if STATE.units == 'lambda':
-        s = STATE.stoich
-        out['afr'] = out['afr'] * s
-        out['target'] = out['target'] * s
-    return out, None
+            return lg.col(ci) if ci is not None else None
+        t = col('time')
+        if t is not None:
+            t = time_to_seconds(t, lg.header[ti], lg.units[ti] if ti < len(lg.units) else '')
+        afr = trim = target = None
+        trims = []
+        for b in banks:
+            known = [np.nan_to_num(c) for c in (col('stft' + b), col('ltft' + b)) if c is not None]
+            trims.append(sum(known) if known else None)
+        if use_afr:
+            afrs = []
+            for b in banks:
+                a = col('afr' + b)
+                if a is not None:
+                    # unit first, plausibility after: lambda 0.9 is not an AFR of 0.9
+                    a = _to_afr(a, STATE.units == 'lambda')
+                    if delay_s > 0 and t is not None:
+                        a = shift_earlier(a, t, delay_s)
+                afrs.append(a)
+            afr, trim = combine_banks(afrs, trims, p['afr_min'], p['afr_max'])
+            target = _to_afr(col('afrtarget'), bool(target_lambda))
+        else:
+            known = [x for x in trims if x is not None]
+            trim = np.mean(np.vstack(known), axis=0) if known else None
+        for key, val in (('rpm', col('rpm')), ('mapkpa', col('map') * STATE.map_scale),
+                         ('avt', col('vetable')), ('afr', afr), ('target', target),
+                         ('trim', trim), ('inj', col('inj')), ('clt', col('clt')), ('time', t),
+                         ('log_id', np.full(lg.rows, lid))):
+            parts[key].append(nan if val is None else val)
+    out = {k: np.concatenate(v) for k, v in parts.items()}
+    for k in ('trim', 'inj', 'clt', 'time'):
+        if not np.isfinite(out[k]).any():
+            out[k] = None
+    return out
 
 
-def params_from_signals(sig):
-    """Map camelCase client signals to the tuner's snake_case params."""
-    raw = sig.get('params') or {}
-
-    def num(key, default):
-        try:
-            return float(raw.get(key, default))
-        except (TypeError, ValueError):
-            return default
-
-    def flag(key, default):
-        v = raw.get(key, default)
-        if isinstance(v, str):
-            return v.lower() in ('true', '1', 'on')
-        return bool(v)
-
+def tuner_params():
+    """The tuner's snake_case parameters from the session settings."""
+    s = STATE.params
     p = {
-        'rpm_min': num('rpmMin', PARAM_DEFAULTS['rpmMin']),
-        'rpm_max': num('rpmMax', PARAM_DEFAULTS['rpmMax']),
-        'afr_min': num('afrMin', PARAM_DEFAULTS['afrMin']),
-        'afr_max': num('afrMax', PARAM_DEFAULTS['afrMax']),
-        'use_clt': flag('useClt', PARAM_DEFAULTS['useClt']),
-        'clt_min': num('cltMin', PARAM_DEFAULTS['cltMin']),
-        'use_transient': flag('useTrans', PARAM_DEFAULTS['useTrans']),
-        'trans_rpm': num('transRpm', PARAM_DEFAULTS['transRpm']),
-        'trans_map': num('transMap', PARAM_DEFAULTS['transMap']),
-        'strength': num('strength', PARAM_DEFAULTS['strength']),
-        'max_change': num('maxChange', PARAM_DEFAULTS['maxChange']),
-        'min_samples': num('minSamples', PARAM_DEFAULTS['minSamples']),
-        'smoothing': num('smoothing', PARAM_DEFAULTS['smoothing']),
-        'blend_tables': flag('blend', PARAM_DEFAULTS['blend']),
-        'stoich': num('stoich', PARAM_DEFAULTS['stoich']),
+        'rpm_min': min(s['rpmMin'], s['rpmMax']), 'rpm_max': max(s['rpmMin'], s['rpmMax']),
+        'afr_min': min(s['afrMin'], s['afrMax']), 'afr_max': max(s['afrMin'], s['afrMax']),
+        'use_clt': s['useClt'], 'clt_min': s['cltMin'],
+        'use_dfco': s['useDfco'], 'inj_min': s['injMin'],
+        'use_transient': s['useTrans'], 'trans_rpm': s['transRpm'], 'trans_map': s['transMap'],
+        'afr_delay': s['afrDelay'],
+        'strength': s['strength'], 'max_change': s['maxChange'],
+        'min_samples': s['minSamples'], 'smoothing': s['smoothing'],
+        'blend_tables': s['blend'], 'stoich': s['stoich'],
+        'corr_mode': STATE.corr_mode,
     }
     # resolve custom filter rules to per-sample value arrays
-    rules_param = []
+    p['rules'] = []
     for r in STATE.rules:
-        idx = int(r.get('col', -1))
-        if not STATE.logs or not (0 <= idx < len(STATE.logs[0].header)):
-            continue
-        vals = _column_values(idx)
-        if vals is None:
-            continue
-        rules_param.append({'name': STATE.logs[0].header[idx].strip(),
-                            'vals': vals, 'op': r.get('op', '<'),
-                            'value': float(r.get('value', 0))})
-    p['rules'] = rules_param
-    p['corr_mode'] = STATE.corr_mode
+        vals = _column_values(r['col']) if r['col'] >= 0 else None
+        if vals is not None:
+            p['rules'].append({'name': r['name'], 'vals': vals, 'op': r['op'],
+                               'value': r['value']})
     return p
 
 
-def run_analysis(sig):
-    p = params_from_signals(sig)
-    afr_src = STATE.afr_src
-    if not channels_ok(p['corr_mode']):
-        missing = [k for k in ('rpm', 'map', 'vetable', 'afrtarget') if STATE.channels.get(k) is None]
-        STATE.log(f"!! Channels incomplete for the selected correction mode "
-                  f"(missing: {', '.join(missing) or 'wideband/trims'}). "
-                  "Fix the dropdowns in section 2 · Datalogs, then Analyze again.")
+def run_analysis():
+    """Analyze with the current settings. Returns True when results are valid."""
+    STATE.analysis_valid = False
+    if not ready():
+        miss = missing_channels() if STATE.logs else []
+        STATE.last_error = (f"Channel mapping is incomplete — missing: {', '.join(miss)}." if miss
+                            else 'Load a definition, a binary and at least one log first.')
+        STATE.log(f"!! {STATE.last_error}")
         return False
-    samples, err = gather_samples(p['corr_mode'], afr_src)
-    if samples is None:
-        STATE.log(f"!! {err}")
-        return False
+    p = tuner_params()
+    samples = gather_samples(p)
     STATE.tuner.analyze(samples, p)
     STATE.tuner.apply(p)
     STATE.analysis_valid = True
-    STATE.apply_valid = True
+    STATE.live = True
+    STATE.last_error = ''
     st = STATE.tuner.stats
     reasons = ", ".join(f"{k}: {v:,}" for k, v in st['reasons'].items() if v) or "none"
     STATE.log(f"Analyzed {st['used']:,}/{st['total']:,} samples ({p['corr_mode']} mode). "
               f"Excluded: {reasons}")
-    if st.get('units_hint'):
-        STATE.log(f"!! {st['units_hint']}")
-    # sanity check: all samples binned into a single MAP row means the MAP
-    # channel or its unit is wrong (e.g. Bar values read as kPa)
-    try:
-        wsum = None
-        for w in STATE.tuner.W:
-            r = np.asarray(w).sum(axis=1)
-            wsum = r if wsum is None else wsum + r
-        if wsum is not None and len(wsum) > 3 and wsum.sum() > 0 and int((wsum > 0).sum()) <= 1:
-            STATE.log("!! All samples landed in one MAP row — the MAP channel or its unit "
-                      "is wrong. Check the 'Manifold pressure' channel and the MAP In "
-                      "(Bar/kPa) setting, then Analyze again.")
-    except Exception:  # noqa: BLE001
-        pass
+    STATE.notes = _analysis_notes(p, samples)
     return True
 
 
-# ----------------------------------------------------------------------------- 
+def _analysis_notes(p, samples):
+    """Sanity checks worth telling the user about: [(level, html)]."""
+    notes = []
+    tun, st = STATE.tuner, STATE.tuner.stats
+    use_afr = p['corr_mode'] != 'trim'
+    wide = None
+    if use_afr:
+        ci = STATE.channels.get('afr1')
+        ci = STATE.channels.get('afr2') if ci is None else ci
+        wide = looks_like_lambda(_column_values(ci))
+    if wide is not None and wide != (STATE.units == 'lambda'):
+        notes.append(('bad', f"The wideband channel looks like <b>{'lambda' if wide else 'AFR'}</b>, but "
+                             f"“wideband reads” is set to {'lambda' if STATE.units == 'lambda' else 'AFR'}. "
+                             "Change it in Correction source."))
+    if not st['used']:
+        worst = max(st['reasons'], key=st['reasons'].get, default='')
+        notes.append(('bad', "No sample passed the filters, so nothing was tuned. Most were excluded by "
+                             f"<b>{esc(worst)}</b>."))
+    elif int((sum(np.asarray(w).sum(axis=1) for w in tun.W) > 0).sum()) <= 1:
+        notes.append(('bad', "All samples landed in one MAP row — check the <b>Manifold pressure</b> channel "
+                             "and the Bar / kPa setting."))
+    trim = samples.get('trim')
+    if p['corr_mode'] != 'afr' and (trim is None or np.nanmax(np.abs(trim)) < 0.01):
+        notes.append(('bad' if p['corr_mode'] == 'trim' else 'info',
+                      "All fuel trims in these logs are zero"
+                      + (" — there is nothing to learn from in trims-only mode." if p['corr_mode'] == 'trim'
+                         else ", so the result equals plain AFR ÷ target.")))
+    if p['use_transient'] and samples.get('time') is None:
+        notes.append(('warn', "The transient filter needs a <b>Timestamp</b> channel and is not active."))
+    if use_afr and p['afr_delay'] > 0 and samples.get('time') is None:
+        notes.append(('warn', "Wideband delay compensation needs a <b>Timestamp</b> channel and is not active."))
+    if use_afr and p['afr_delay'] <= 0 and samples.get('time') is not None:
+        notes.append(('info', "Wideband delay compensation is off: readings are matched to the operating point "
+                              "at the moment they were logged, not the one that caused them. "
+                              '<button class="linkbtn" data-on:click="@post(\'/api/delay/estimate\')">'
+                              "Estimate the delay from these logs</button>"))
+    for r in STATE.rules:
+        if r['col'] < 0:
+            notes.append(('warn', f"Filter rule <b>{esc(r['name'])} {esc(r['op'])} {r['value']:g}</b> is inactive: "
+                                  "the logs have no such column."))
+    return notes
+
+
+DELAY_STEPS = np.arange(0, 1001, 25)       # ms
+
+
+def estimate_delay():
+    """Find the wideband delay that makes samples of the same cell agree best.
+    Returns (delay_ms or None, message)."""
+    if not ready() or STATE.corr_mode == 'trim':
+        return None, 'The delay can only be estimated with wideband data and all channels mapped.'
+    p = tuner_params()
+    tun = STATE.tuner
+    curve = []
+    for d in DELAY_STEPS:
+        s = gather_samples(p, delay_s=d / 1000.0)
+        if s['time'] is None:
+            return None, 'The delay cannot be estimated: the logs have no usable Timestamp channel.'
+        mask, _ = tun.filter_samples(s, p)
+        if mask.sum() < 500:
+            return None, 'Too few usable samples to estimate the delay (at least 500 needed).'
+        cells = (np.digitize(s['rpm'][mask], tun.rpm_ax) * 10000
+                 + np.digitize(s['mapkpa'][mask], tun.map_ax) * 100
+                 + np.rint(s['avt'][mask]).astype(int))
+        curve.append(in_cell_scatter(s['afr'][mask] / s['target'][mask], cells))
+    best = int(np.argmin(curve))
+    gain = 1 - curve[best] / curve[0] if curve[0] > 0 else 0
+    if best == len(curve) - 1 or gain < 0.03:
+        return None, ('No clear delay found in these logs — shifting the wideband does not make the '
+                      'samples agree better. The setting was left as it is.')
+    ms = int(DELAY_STEPS[best])
+    return ms, (f"Wideband delay estimated at {ms} ms: spread within a cell drops from "
+                f"{curve[0] * 100:.1f}% to {curve[best] * 100:.1f}%.")
+
+
+# ---- protection against applying a log twice --------------------------------
+def reused_logs():
+    """Names of loaded logs whose correction is already part of the loaded
+    binary, following saved tunes back from its VE tables."""
+    if STATE.bin_data is None or not STATE.logs:
+        return []
+    names = {lg.digest: os.path.basename(lg.path) for lg in STATE.logs}
+    todo, seen, hits = [STATE.tuner.ve_hash(STATE.bin_data)], set(), []
+    while todo:
+        ve = todo.pop()
+        if ve in seen:
+            continue
+        seen.add(ve)
+        for e in STATE.ledger:
+            if e['ve_out'] == ve:
+                todo.append(e['ve_in'])
+                if e['log'] in names and names[e['log']] not in hits:
+                    hits.append(names[e['log']])
+    return hits
+
+
+def older_logs():
+    """Logs last modified before the binary was: possibly from an earlier tune."""
+    if not STATE.bin_mtime:
+        return []
+    return [os.path.basename(lg.path) for lg in STATE.logs
+            if lg.mtime and lg.mtime < STATE.bin_mtime - 60]
+
+
+def reuse_blocked():
+    return bool(reused_logs()) and not STATE.reuse_ack
+
+
+def remember_tune(blob):
+    """The tuned binary left the app: note which logs shaped it."""
+    tun = STATE.tuner
+    ve_in, ve_out = tun.ve_hash(STATE.bin_data), tun.ve_hash(blob)
+    if ve_in == ve_out:
+        return
+    for lg in STATE.logs:
+        entry = {'log': lg.digest, 've_in': ve_in, 've_out': ve_out,
+                 'bin': os.path.basename(STATE.bin_path or '')}
+        if entry not in STATE.ledger:
+            STATE.ledger.append(entry)
+    del STATE.ledger[:-300]
+    STATE.save_store()
+
+
+def changed_cells():
+    if not STATE.analysis_valid:
+        return 0
+    return sum(int((n != o).sum()) for n, o in zip(STATE.tuner.new_raw, STATE.tuner.orig_raw))
+
+
+def can_save():
+    return changed_cells() > 0 and not reuse_blocked()
+
+
+# -----------------------------------------------------------------------------
 # fragments (server-rendered HTML)
-# ----------------------------------------------------------------------------- 
+# -----------------------------------------------------------------------------
+def _post(path):
+    return f'data-on:click="@post(\'{path}\')"'
+
+
+def _base(path):
+    return esc(os.path.basename(path)) if path else ''
+
+
 def msglog_frag():
-    body = '\n'.join(esc(m) for m in STATE.messages[-40:])
-    return f'<pre id="msglog-pre">{body or "ready"}</pre>'
+    lines = []
+    for m in STATE.messages[-60:]:
+        cls = ' class="err"' if m.startswith('!!') else ''
+        lines.append(f'<div{cls}>{esc(m.lstrip("! "))}</div>')
+    return ''.join(lines) or '<div>Ready.</div>'
 
 
-def statusbar_frag():
-    bits = []
-    if STATE.xdf_path:
-        bits.append(f"XDF: {esc(os.path.basename(STATE.xdf_path))}")
-    if STATE.bin_path:
-        bits.append(f"BIN: {esc(os.path.basename(STATE.bin_path))}")
-    if STATE.ve_tables:
-        bits.append(f"{len(STATE.ve_tables)} VE tables")
-    if STATE.bin_data is not None:
-        bits.append("little-endian" if not STATE.tuner.big else "big-endian")
-    if STATE.logs:
-        bits.append(f"{len(STATE.logs)} log(s)")
-    pills = ''.join(f'<span class="pill">{b}</span>' for b in bits) or \
-        '<span class="pill dim">load a definition to begin</span>'
-    return f'<div class="pills">{pills}</div>'
+def lastmsg_frag():
+    m = STATE.messages[-1] if STATE.messages else 'Ready.'
+    return f'<span class="{"err" if m.startswith("!!") else ""}">{esc(m.lstrip("! "))}</span>'
 
 
-def definfo_frag():
-    if not STATE.xdf_path:
-        return '<span class="dim">no definition loaded</span>'
-    n = len(STATE.ve_tables)
-    info = f"{n} VE tables · base offset 0x{STATE.xdf_base:X}"
-    cls = "dim" if n else "bad"
-    return f'<span class="{cls}">{esc(os.path.basename(STATE.xdf_path))} — {info}</span>'
+def steps_frag():
+    """Progress strip in the header; every step links to its section."""
+    n = len(STATE.logs)
+    miss = missing_channels() if STATE.logs else []
+    steps = [
+        ('sec-files', 'Definition', bool(STATE.ve_tables), ''),
+        ('sec-files', 'Binary', STATE.bin_data is not None,
+         'warn' if STATE.pending_bin else ''),
+        ('sec-logs', f'{n} log{"s" if n != 1 else ""}' if n else 'Logs', bool(n), ''),
+        ('sec-channels', 'Channels', bool(n) and not miss, 'warn' if miss else ''),
+        ('results', 'Analysis', STATE.analysis_valid, ''),
+    ]
+    out = []
+    for i, (target, label, done, extra) in enumerate(steps, 1):
+        cls = 'done' if done else extra
+        mark = '✓' if done else ('!' if extra else str(i))
+        out.append(f'<a class="step {cls}" href="#{target}"><i>{mark}</i>{esc(label)}</a>')
+    return ''.join(out)
+
+
+def badges():
+    """One-line status shown in the header of every settings section."""
+    n = len(STATE.logs)
+    miss = missing_channels() if n else []
+    s = STATE.params
+    active = (1 + int(s['useClt']) + int(s['useDfco']) + int(s['useTrans'])
+              + int(STATE.corr_mode != 'trim') + sum(1 for r in STATE.rules if r['col'] >= 0))
+    mapped = sum(1 for k in CHANNEL_KEYS if STATE.channels.get(k) is not None)
+    files = (_base(STATE.bin_path) if STATE.bin_data is not None else
+             'definition only' if STATE.ve_tables else 'binary only' if STATE.pending_bin else 'empty')
+    return {
+        'files': files,
+        'logs': f'{n} · {sum(lg.rows for lg in STATE.logs):,} rows' if n else 'empty',
+        'channels': (f'<span class="warn">{len(miss)} missing</span>' if miss
+                     else f'{mapped} of {len(CHANNEL_KEYS)} mapped' if n else '—'),
+        'source': {'afr': 'AFR', 'afr+trim': 'AFR × trims', 'trim': 'trims only'}[STATE.corr_mode],
+        'filters': f'{active} active',
+        'tuning': f"{s['strength']:g}% · max ±{s['maxChange']:g}%",
+    }
+
+
+def _picker(kind, label, cls='btn'):
+    """Upload button (web) or native Browse button (desktop)."""
+    if WEB_MODE:
+        return f'<button class="{cls}" data-on:click="uploadPick(\'{kind}\')">{label}</button>'
+    return f'<button class="{cls}" {_post("/api/pick/" + ("logs" if kind == "log" else kind))}>{label}</button>'
+
+
+def filerows_frag():
+    """What is loaded, with a button to pick or replace it."""
+    rows = []
+    for kind, title, path, info in (
+            ('xdf', 'Definition', STATE.xdf_path if STATE.ve_tables else None,
+             f'{len(STATE.ve_tables)} VE tables · base offset 0x{STATE.xdf_base & 0xFFFFFFFF:X}'),
+            ('bin', 'Binary', STATE.bin_path if STATE.bin_data is not None else
+             (STATE.pending_bin or {}).get('name') or (STATE.pending_bin or {}).get('path'),
+             'waiting for a definition' if STATE.pending_bin else
+             f'{len(STATE.bin_data or b"") // 1024} KB · {len(STATE.tuner.tables)} tables read')):
+        body = (f'<b title="{esc(path)}">{_base(path)}</b><span class="dim small">{info}</span>' if path
+                else f'<span class="dim">no .{kind} loaded</span>')
+        rows.append(f'<div class="filerow{" ok" if path else ""}"><span class="filekind">{title}</span>'
+                    f'<span class="fileinfo">{body}</span>'
+                    f'{_picker(kind, "Replace" if path else "Choose…", "btn mini")}</div>')
+    return ''.join(rows)
 
 
 def loglist_frag():
     if not STATE.logs:
-        return '<div class="dim" style="padding:6px 2px">no logs loaded</div>'
+        return '<div class="dim small">No logs loaded. All logs of a session must have identical columns.</div>'
     rows = []
     for i, lg in enumerate(STATE.logs):
         rows.append(
             f'<div class="logrow"><span class="logname" title="{esc(lg.path)}">'
-            f'{esc(os.path.basename(lg.path))}</span>'
-            f'<span class="dim">{lg.rows:,} rows</span>'
-            f'<button class="mini" data-on:click="@post(\'/api/logs/remove/{i}\')">✕</button></div>')
+            f'{_base(lg.path)}</span><span class="dim small">{lg.rows:,} rows</span>'
+            f'<button class="x" title="Remove this log" aria-label="Remove this log" '
+            f'{_post(f"/api/logs/remove/{i}")}>✕</button></div>')
+    if len(STATE.logs) > 1:
+        rows.append(f'<button class="linkbtn" {_post("/api/logs/clear")}>Remove all logs</button>')
     return ''.join(rows)
 
 
 def chanmap_frag():
     if not STATE.logs:
-        return '<div class="dim" style="padding:4px 2px">channels appear after logs are added</div>'
+        return '<div class="dim small">Channels are detected when the first log is added.</div>'
     header = STATE.logs[0].header
-    from core.logs import CHANNEL_LABELS
+    need = {'rpm', 'map', 'vetable'} | (set() if STATE.corr_mode == 'trim' else {'afrtarget'})
     cells = []
     for k in CHANNEL_KEYS:
-        req = ' *' if k in ('rpm', 'map', 'vetable', 'afrtarget') else ''
-        if STATE.corr_mode == 'trim' and k == 'afrtarget':
-            req = ''
-        opts = ['<option value="-1">— not available —</option>']
         cur = STATE.channels.get(k)
+        opts = ['<option value="-1">— not available —</option>']
         for i, h in enumerate(header):
             sel = ' selected' if cur == i else ''
-            opts.append(f'<option value="{i}"{sel}>{esc(h.strip() or f"col {i}")}</option>')
+            opts.append(f'<option value="{i}"{sel}>{esc(h.strip() or f"column {i + 1}")}</option>')
+        bad = ' missing' if k in need and cur is None else ''
+        label = CHANNEL_LABELS.get(k, k).rstrip(' *')
+        req = '<span class="req" title="required"> *</span>' if k in need else ''
         cells.append(
-            f'<label class="chan">{CHANNEL_LABELS.get(k, k)}{req}</label>'
+            f'<label class="chan{bad}"><span>{esc(label)}{req}</span>'
             f'<select data-bind="channels.{k}" data-on:change="@post(\'/api/channel\')">'
-            + ''.join(opts) + '</select>')
-    # fingerprint so the server can tell stale-tab channel signals from real ones
-    return (f'<div class="changrid">{"".join(cells)}</div>'
-            f'<span style="display:none" data-signals="{{&quot;channelsLog&quot;: &quot;{_header_hash()}&quot;}}"></span>')
+            + ''.join(opts) + '</select></label>')
+    return f'<div class="changrid">{"".join(cells)}</div>'
+
+
+def _seg(items, active, url):
+    return '<span class="segrow">' + ''.join(
+        f'<button class="seg{" active" if key == active else ""}" {_post(url + key)}>{lbl}</button>'
+        for key, lbl in items) + '</span>'
 
 
 def corrmode_frag():
-    modes = [('afr', 'Wideband AFR vs target (lambda)'),
-             ('afr+trim', 'AFR + fuel trims (trims priority)'),
-             ('trim', 'Fuel trims only — lambda disabled')]
-    btns = ''.join(
-        f'<button class="seg{" active" if STATE.corr_mode == m else ""}" '
-        f'data-on:click="@post(\'/api/corrmode/{m}\')">{lbl}</button>'
-        for m, lbl in modes)
-    hint = {
-        'afr': 'correction = AFR ÷ AFR target per sample',
-        'afr+trim': 'per sample: trim ≠ 0 → correction = 1 + trims/100 (ECU already '
-                    'compensating — the wideband reads the corrected mixture); '
-                    'trim = 0 → correction = AFR ÷ target (open loop)',
-        'trim': 'correction = 1 + (STFT + LTFT)/100 — no wideband or AFR target needed',
-    }[STATE.corr_mode]
-    return (f'<div class="segrow">{btns}</div>'
-            f'<div class="small dim" style="margin-top:5px">{hint}</div>')
+    modes = [('afr', 'Wideband AFR', 'AFR ÷ target. For open loop with fuel trims disabled.'),
+             ('afr+trim', 'AFR × fuel trims', 'AFR ÷ target × (1 + trims). The wideband reads the mixture '
+                                              'after the trims, so both parts of the error count.'),
+             ('trim', 'Fuel trims only', '1 + (STFT + LTFT). No wideband needed; closed loop only.')]
+    return '<div class="choices">' + ''.join(
+        f'<button class="choice{" active" if STATE.corr_mode == m else ""}" {_post("/api/corrmode/" + m)}>'
+        f'<b>{title}</b><span>{text}</span></button>' for m, title, text in modes) + '</div>'
 
 
 def optsrow_frag():
-    ub = ''.join(f'<button class="seg mini{" active" if (STATE.map_scale == 100.0) == (u == "bar") else ""}" '
-                 f'data-on:click="@post(\'/api/mapunit/{u}\')">{lbl}</button>'
-                 for u, lbl in (('bar', 'Bar'), ('kpa', 'kPa')))
-    sb = ''.join(f'<button class="seg mini{" active" if STATE.afr_src == s else ""}" '
-                 f'data-on:click="@post(\'/api/afrsrc/{s}\')">{lbl}</button>'
-                 for s, lbl in (('avg', 'avg banks'), ('b1', 'bank 1'), ('b2', 'bank 2')))
-    return (f'<div class="row" style="margin-top:6px"><span class="small dim">MAP in</span>{ub}'
-            f'<span class="small dim">AFR source</span>{sb}</div>')
+    rows = []
+    if STATE.corr_mode != 'trim':
+        rows.append('<div class="frow"><span>wideband reads <span class="help" data-help="units"></span></span>'
+                    + _seg([('afr', 'AFR'), ('lambda', 'Lambda')], STATE.units, '/api/units/') + '</div>')
+        rows.append('<div class="frow"><span>stoich AFR <span class="help" data-help="stoich"></span></span>'
+                    '<input type="number" step="0.1" min="5" max="20" data-bind="params.stoich" '
+                    'data-on:change="@post(\'/api/params\')"></div>')
+        rows.append('<div class="frow"><span>wideband delay <span class="help" data-help="delay"></span></span>'
+                    '<span class="pair"><input type="number" step="25" min="0" max="1500" '
+                    'data-bind="params.afrDelay" data-on:change="@post(\'/api/params\')">'
+                    '<span class="dim small">ms</span>'
+                    '<button class="btn mini" data-attr:disabled="!$ready || $estimating" data-indicator:estimating '
+                    f'{_post("/api/delay/estimate")}>Estimate</button></span></div>')
+        if STATE.delay_info:
+            rows.append(f'<div class="dim small">{esc(STATE.delay_info)}</div>')
+    rows.append('<div class="frow"><span>bank <span class="help" data-help="bank"></span></span>'
+                + _seg([('avg', 'both'), ('b1', '1'), ('b2', '2')], STATE.afr_src, '/api/afrsrc/') + '</div>')
+    return ''.join(rows)
+
+
+def mapunit_frag():
+    if not STATE.logs:
+        return ''
+    return ('<div class="frow"><span>pressure logged in <span class="help" data-help="mapunit"></span></span>'
+            + _seg([('bar', 'Bar'), ('kpa', 'kPa')], 'bar' if STATE.map_scale == 100.0 else 'kpa',
+                   '/api/mapunit/') + '</div>')
 
 
 RULE_OPS = [('<', '&lt;'), ('<=', '≤'), ('>', '&gt;'), ('>=', '≥'), ('==', '='), ('!=', '≠')]
@@ -786,463 +1058,611 @@ COMMON_RULE_COLUMNS = ['accelerator pedal', 'accel pedal', 'tps', 'fuel inj',
                        'engine speed', 'map', 'coolant', 'afr']
 
 
-def _rule_column_options(header, current):
+def _rule_column_options(header, rule):
     """<option> list for a rule's column select: common columns first, rest alphabetical."""
-    from core.logs import _norm
-    normed = [(i, _norm(h), h.strip() or f"col {i}") for i, h in enumerate(header)]
+    cur = rule['col']
     common, rest = [], []
-    for i, n, disp in normed:
+    for i, h in enumerate(header):
+        n, disp = _norm(h), h.strip() or f"column {i + 1}"
         (common if any(frag in n for frag in COMMON_RULE_COLUMNS) else rest).append((i, disp))
     rest.sort(key=lambda t: t[1].lower())
 
     def opt(i, disp):
-        sel = ' selected' if current == i else ''
-        return f'<option value="{i}"{sel}>{esc(disp)}</option>'
-    out = [opt(i, d) for i, d in common]
+        return f'<option value="{i}"{" selected" if cur == i else ""}>{esc(disp)}</option>'
+    out = []
+    if not 0 <= cur < len(header):
+        out.append(f'<option value="{cur}" selected>{esc(rule["name"] or "column")} (not in log)</option>')
+    out += [opt(i, d) for i, d in common]
     if rest:
         out.append('<optgroup label="all columns">')
         out += [opt(i, d) for i, d in rest]
         out.append('</optgroup>')
-    if current is not None and not (0 <= current < len(header)):
-        out.append(f'<option value="{current}" selected>column {current} (missing)</option>')
     return ''.join(out)
 
 
 def rules_frag():
-    """Always visible: existing rules + presets + add button (columns once a log is loaded)."""
+    """Existing rules + presets + add button (columns once a log is loaded)."""
     header = STATE.logs[0].header if STATE.logs else []
     rows = []
     for i, r in enumerate(STATE.rules):
-        col_ok = 0 <= r['col'] < len(header)
-        if col_ok:
-            col_html = _rule_column_options(header, r['col'])
-        else:
-            col_html = f'<option value="{r["col"]}" selected>column {r["col"]} (missing)</option>'
+        off = not 0 <= r['col'] < len(header)
         ops = ''.join(f'<option value="{o}"{" selected" if r["op"] == o else ""}>{lbl}</option>'
                       for o, lbl in RULE_OPS)
-        warn = ' title="column not present in the loaded logs"' if not col_ok else ''
+        upd = f'data-on:change="@post(\'/api/rule/update/{i}\')"'
         rows.append(
-            f'<div class="rulerow"{warn}>'
-            f'<select data-bind="rules.{i}.col" data-on:change="@post(\'/api/rule/update/{i}\')">{col_html}</select>'
-            f'<select data-bind="rules.{i}.op" data-on:change="@post(\'/api/rule/update/{i}\')">{ops}</select>'
-            f'<input type="number" step="0.1" data-bind="rules.{i}.val" value="{r["value"]}" '
-            f'data-on:change="@post(\'/api/rule/update/{i}\')">'
-            f'<button class="mini" data-on:click="@post(\'/api/rule/remove/{i}\')">✕</button></div>')
-    body = ''.join(rows) or '<div class="dim small">no rules yet — all samples kept</div>'
-    presets = ''
-    if STATE.logs:
-        nh = [_norm(h) for h in header]
-        chips = []
-        for frag_, op, val, lbl in (('accelerator pedal', '>', 1.0, 'pedal &gt; 1'),
-                                    ('tps', '>', 0.5, 'TPS &gt; 0.5'),
-                                    ('accelerator pedal', '>', 2.0, 'pedal &gt; 2')):
-            idx = next((i for i, n in enumerate(nh) if frag_ in n), None)
-            if idx is not None:
-                chips.append(f'<button class="chip" title="add rule: {lbl.replace("&gt;", ">")}" '
-                             f'data-on:click="@post(\'/api/rule/preset/{idx}/{op}/{val}\')">{lbl}</button>')
-        presets = ('<span class="dim small">quick add:</span>' + ''.join(chips)) if chips else ''
-    add = '<button class="btn mini" data-on:click="@post(\'/api/rule/add\')">+ add rule</button>'
-    note = '' if STATE.logs else '<div class="dim small">column choices fill in once a log is loaded</div>'
-    return f'{note}<div class="rulelist">{body}</div><div class="ruleadd">{add}{presets}</div>'
-
-
-def _col_opts_html(inner):
-    return inner
+            f'<div class="rulerow{" off" if off and header else ""}">'
+            f'<select aria-label="column" data-bind="rules.{i}.col" {upd}>{_rule_column_options(header, r)}</select>'
+            f'<select aria-label="comparison" class="op" data-bind="rules.{i}.op" {upd}>{ops}</select>'
+            f'<input aria-label="value" type="number" step="any" data-bind="rules.{i}.val" {upd}>'
+            f'<button class="x" title="Remove rule" aria-label="Remove rule" '
+            f'{_post(f"/api/rule/remove/{i}")}>✕</button></div>')
+    if not header:
+        return ''.join(rows) + '<div class="dim small">Rules can be edited once a log is loaded.</div>'
+    nh = [_norm(h) for h in header]
+    chips = []
+    for frag_, val, lbl in (('accelerator pedal', 1.0, 'pedal &gt; 1'), ('tps', 0.5, 'TPS &gt; 0.5')):
+        idx = next((i for i, n in enumerate(nh) if frag_ in n), None)
+        if idx is not None and not any(r['col'] == idx for r in STATE.rules):
+            chips.append(f'<button class="chip" {_post(f"/api/rule/preset/{idx}/%3E/{val}")}>+ {lbl}</button>')
+    return (''.join(rows) + f'<div class="ruleadd"><button class="chip" {_post("/api/rule/add")}>+ rule</button>'
+            f'{"".join(chips)}</div>')
 
 
 def recents_frag():
     out = []
-    labels = {'xdf': 'XDF', 'bin': 'binary', 'log': 'log'}
-    for kind in ('xdf', 'bin', 'log'):
-        lst = STATE.recent.get(kind, [])
-        if not lst:
-            continue
-        chips = []
-        seen = set()
-        for i, p in enumerate(lst):
-            label = os.path.basename(p) or p
+    for kind, label in (('xdf', 'XDF'), ('bin', 'Binary'), ('log', 'Log')):
+        chips, seen = [], set()
+        for i, p in enumerate(STATE.recent.get(kind, [])):
+            name = os.path.basename(p) or p
             # The chip only shows the basename, so hide repeats of the same
             # name even when they came in through another path (e.g. the
             # uploads copy vs. the file picked from disk).
-            visible = label.casefold()
-            if visible in seen:
+            if name.casefold() in seen:
                 continue
-            seen.add(visible)
-            chips.append(
-                f'<button class="chip" title="{esc(p)}" '
-                f'data-on:click="@post(\'/api/recent/{kind}/{i}\')">'
-                f'{esc(label)}</button>')
+            seen.add(name.casefold())
+            chips.append(f'<button class="chip" title="{esc(p)}" {_post(f"/api/recent/{kind}/{i}")}>'
+                         f'{esc(name)}</button>')
             if len(chips) == 5:
                 break
-        out.append(f'<div class="recentrow"><span class="dim">{labels[kind]}:</span>'
-                   f'{"".join(chips)}</div>')
-    return f'<div id="recents-in">{"".join(out) or "<span class=\"dim\">no recent files yet</span>"}</div>'
-
-
-def cell_html(rr, cc, d):
-    """One <td> for the VE grid (d = view data dict)."""
-    W = d['W'][rr, cc]
-    hit = W > 0
-    tuned = bool(d['hit'][rr, cc])
-    orig = d['orig'][rr, cc]
-    new = d['new'][rr, cc]
-    delta = (new / orig - 1.0) if orig > 0 else 0.0
-    fac = d['fac'][rr, cc]
-    mode = d['mode']
-    if mode == 'tuned':
-        txt = f"{new:.3f}"
-    elif mode == 'orig':
-        txt = f"{orig:.3f}"
-    elif mode == 'delta':
-        pct = delta * 100
-        if tuned:
-            # show tiny changes honestly instead of rounding them to "+0.0"
-            txt = f"{pct:+.2f}" if tuned and 0.0 < abs(pct) < 0.05 else f"{pct:+.1f}"
-        else:
-            txt = "·" if not hit else "0.0"
-    elif mode == 'factor':
-        txt = f"{fac:.3f}" if hit else "·"
-    else:
-        txt = f"{W:.0f}" if hit else "·"
-    if mode == 'samples':
-        if hit:
-            t = min(1.0, W / max(d['wmax'], 1e-9))
-            bg = css(lerp(HEAT_NONE, HEAT_COUNT, 0.38 + 0.62 * t))
-            fg = '#eaf5ec'
-        else:
-            bg, fg = css(HEAT_NONE), '#8b94a1'
-    else:
-        bg = css(heat_bg(delta if tuned else 0.0, d['vmax']))
-        fg = '#ffffff' if tuned or hit else '#8b94a1'
-    tip = (f"MAP {d['map_ax'][rr]:.0f} kPa @ {int(d['rpm_ax'][cc])} rpm\n"
-           f"original: {orig:.3f}\nnew: {new:.3f} ({delta * 100:+.1f}%)\n"
-           f"factor: {fac:.3f}\nsamples: {W:.1f}")
-    return (f'<td style="background:{bg};color:{fg}" title="{esc(tip)}">{txt}</td>')
+        if chips:
+            out.append(f'<div class="recentrow"><span class="dim small">{label}</span>{"".join(chips)}</div>')
+    return ''.join(out) or '<span class="dim small">Files you use appear here.</span>'
 
 
 def _fmt_val(v):
     a = abs(v)
-    if a >= 1000:
-        return f"{v:.0f}"
-    if a >= 100:
-        return f"{v:.1f}"
-    if a >= 10:
-        return f"{v:.2f}"
-    return f"{v:.3f}"
+    return f"{v:.0f}" if a >= 1000 else f"{v:.1f}" if a >= 100 else f"{v:.2f}" if a >= 10 else f"{v:.3f}"
 
 
-def param_grid_frag(t):
-    """16x16 grid of the weighted per-cell mean of the selected log parameter."""
-    pa = _param_arrays()
-    if pa is None:
-        return '<div class="dim" style="padding:10px">parameter data unavailable — run Analyze first</div>'
-    mean, weight, label = pa
+def _grid_html(cell):
+    """MAP x RPM table; cell(row, col) returns one <td>."""
     tun = STATE.tuner
-    m = mean[t]
-    w = weight[t]
-    hit = w > 0
-    if hit.any():
-        vals = m[hit]
-        vmin, vmax = float(vals.min()), float(vals.max())
+    cols = ''.join(f'<th scope="col">{int(v)}</th>' for v in tun.rpm_ax)
+    rows = ''.join(
+        f'<tr><th scope="row">{tun.map_ax[r]:.0f}</th>'
+        + ''.join(cell(r, c) for c in range(len(tun.rpm_ax))) + '</tr>'
+        for r in range(len(tun.map_ax)))
+    return (f'<div class="gridwrap"><table class="ve"><thead><tr><th class="corner">kPa \\ rpm</th>{cols}</tr></thead>'
+            f'<tbody>{rows}</tbody></table></div>')
+
+
+def _td(txt, bg, tip, cls=''):
+    style = f' style="background:{css(bg)}"' if bg != HEAT_NONE else ''
+    return f'<td{f" class={chr(34)}{cls}{chr(34)}" if cls else ""}{style} title="{esc(tip)}">{txt}</td>'
+
+
+def table_frag(t, facs):
+    """The 16x16 grid for table index t in the current view mode."""
+    tun, mode = STATE.tuner, STATE.view_mode
+    td, ts = tun.tables[t], tun.table_stats[t]
+    W, orig, new, fac = tun.W[t], tun.orig[t], tun.new[t], facs[t]
+    mins, vmax = STATE.params['minSamples'], STATE.params['maxChange'] / 100.0
+    wmax = max(float(tun.W.max()), 1.0)
+
+    def cell(r, c):
+        w, o, n = W[r, c], orig[r, c], new[r, c]
+        hit, tuned = w > 0, w >= mins
+        delta = (n / o - 1.0) if o > 0 else 0.0
+        if mode == 'tuned':
+            txt = f"{n:.3f}"
+        elif mode == 'orig':
+            txt = f"{o:.3f}"
+        elif mode == 'delta':
+            # show tiny changes honestly instead of rounding them to "+0.0"
+            pct = delta * 100
+            txt = (f"{pct:+.2f}" if 0.0 < abs(pct) < 0.05 else f"{pct:+.1f}") if tuned else '·'
+        elif mode == 'factor':
+            txt = f"{fac[r, c]:.3f}" if hit else '·'
+        else:
+            txt = f"{w:.0f}" if hit else '·'
+        if mode == 'samples':
+            bg = lerp(HEAT_NONE, HEAT_COUNT, 0.3 + 0.7 * min(1.0, (w / wmax) ** 0.5)) if hit else HEAT_NONE
+        else:
+            bg = heat_bg(delta if tuned else 0.0, vmax)
+        tip = (f"{tun.map_ax[r]:.0f} kPa @ {int(tun.rpm_ax[c])} rpm\n"
+               f"original {o:.3f} → new {n:.3f} ({delta * 100:+.1f}%)\n"
+               f"factor {fac[r, c]:.3f} · {w:.1f} samples"
+               + ('' if tuned else f"\nbelow the minimum of {mins:g} samples — unchanged" if hit else '\nno data'))
+        return _td(txt, bg, tip, '' if tuned else 'low' if hit else 'nodata')
+    head = (f"{ts['samples']:.0f} samples · {ts['tuned']} of {td.rows * td.cols} cells tuned"
+            f" · change {ts['dmin'] * 100:+.1f} … {ts['dmax'] * 100:+.1f}%")
+    return _card_head(t, head) + _grid_html(cell)
+
+
+def _card_head(t, text):
+    td = STATE.tuner.tables[t]
+    short = td.description.split(' - ')[-1].strip() if td.description else td.title
+    return f'<div class="tabhead"><b>VE {t + 1}</b> <span>{esc(short)}</span><span class="dim">{text}</span></div>'
+
+
+def _param_arrays():
+    """Per-cell (mean, weight, label) for the selected parameter view, or None."""
+    tun, key = STATE.tuner, STATE.param_view
+    if not STATE.analysis_valid or tun.stored is None:
+        return None
+    if key in ('afr', 'target'):
+        vals = tun.stored[key]
+        label = 'Measured AFR' if key == 'afr' else 'AFR target'
+    elif key == 'lambda':
+        base = tun.stored['afr']
+        vals = base / STATE.params['stoich'] if base is not None else None
+        label = f"Lambda (stoich {STATE.params['stoich']:.2f})"
+    elif isinstance(key, tuple):
+        raw = _column_values(key[1])
+        vals = raw[tun.stored['mask']] if raw is not None else None
+        label = STATE.logs[0].header[key[1]].strip() or f"column {key[1] + 1}"
     else:
-        vmin = vmax = 0.0
-    cols = ''.join(f'<th>{int(v)}</th>' for v in tun.rpm_ax)
-    rows = []
-    for rr in range(len(tun.map_ax)):
-        cells = []
-        for cc in range(len(tun.rpm_ax)):
-            if hit[rr, cc]:
-                v = m[rr, cc]
-                txt = _fmt_val(v)
-                rng = (vmax - vmin) or 1.0
-                tt = min(1.0, (v - vmin) / rng)
-                bg = css(lerp(HEAT_NONE, HEAT_COUNT, 0.3 + 0.7 * tt))
-                fg = '#eaf5ec'
-                tip = f"mean {txt}\nsamples: {w[rr, cc]:.1f}"
-            else:
-                txt, bg, fg, tip = '·', css(HEAT_NONE), '#8b94a1', 'no data'
-            cells.append(f'<td style="background:{bg};color:{fg}" title="{esc(tip)}">{txt}</td>')
-        rows.append(f'<tr><th>{tun.map_ax[rr]:.0f}</th>{"".join(cells)}</tr>')
-    n = int(weight[t].sum())
-    return (f'<div class="tabhead">per-cell mean of “{esc(label)}” · {n:.0f} samples in table VE {t + 1}'
-            f' · range {fmt_val_char(vmin, vmax)}</div>'
-            f'<table class="ve"><tr><th class="corner">kPa\\rpm</th>{cols}</tr>{"".join(rows)}</table>')
+        return None
+    if vals is None:
+        return None
+    # a few blank cells in the log must not wipe out whole map cells
+    ok = np.isfinite(vals)
+    mean, weight = tun.param_means(np.where(ok, vals, 0.0))
+    if not ok.all():
+        share, _ = tun.param_means(ok.astype(float))
+        mean = np.where(share > 0, mean / np.maximum(share, 1e-9), 0.0)
+        weight = weight * share
+    return mean, weight, label
 
 
-def fmt_val_char(vmin, vmax):
-    return f"{_fmt_val(vmin)} … {_fmt_val(vmax)}"
+def param_grid_frag(t, pa):
+    """Weighted per-cell mean of the selected log parameter."""
+    tun = STATE.tuner
+    mean, weight, label = pa
+    m, w = mean[t], weight[t]
+    allhit = mean[weight > 0]              # one colour scale for all tables
+    vmin, vmax = (float(allhit.min()), float(allhit.max())) if allhit.size else (0.0, 0.0)
+
+    def cell(r, c):
+        where = f"{tun.map_ax[r]:.0f} kPa @ {int(tun.rpm_ax[c])} rpm"
+        if w[r, c] <= 0:
+            return _td('·', HEAT_NONE, where + '\nno data', 'nodata')
+        frac = (m[r, c] - vmin) / ((vmax - vmin) or 1.0)
+        return _td(_fmt_val(m[r, c]), lerp(HEAT_NONE, HEAT_COUNT, 0.3 + 0.7 * min(1.0, frac)),
+                   f"{where}\nmean {_fmt_val(m[r, c])} · {w[r, c]:.1f} samples")
+    return _card_head(t, f"cell mean of {esc(label)} · {_fmt_val(vmin)} … {_fmt_val(vmax)} over all tables") \
+        + _grid_html(cell)
+
+
+def _param_key():
+    cur = STATE.param_view
+    return f'col:{cur[1]}' if isinstance(cur, tuple) else (cur or '')
 
 
 def param_select_frag():
-    """Dropdown of viewable per-cell parameters (derived + every CSV column)."""
-    cur = STATE.param_view
-    cur_key = ''
-    if cur == 'afr':
-        cur_key = 'afr'
-    elif cur == 'target':
-        cur_key = 'target'
-    elif cur == 'lambda':
-        cur_key = 'lambda'
-    elif isinstance(cur, tuple) and cur[0] == 'col':
-        cur_key = f'col:{cur[1]}'
-    opts = ['<option value=""' + (' selected' if not cur_key else '') + '>VE tune views…</option>',
-            '<option value="afr"' + (' selected' if cur_key == 'afr' else '') + '>Measured AFR</option>',
-            '<option value="target"' + (' selected' if cur_key == 'target' else '') + '>AFR target</option>',
-            '<option value="lambda"' + (' selected' if cur_key == 'lambda' else '') + '>Lambda</option>']
+    """Dropdown of viewable per-cell parameters (derived + every log column)."""
+    key = _param_key()
+
+    def opt(val, label):
+        return f'<option value="{val}"{" selected" if key == val else ""}>{esc(label)}</option>'
+    opts = [opt('', 'Log channel…')]
+    if STATE.corr_mode != 'trim':
+        opts += [opt('afr', 'Measured AFR'), opt('target', 'AFR target'), opt('lambda', 'Lambda')]
     if STATE.logs:
-        header = STATE.logs[0].header
-        opts.append('<option disabled>── log columns ──</option>')
-        for i, h in enumerate(header):
-            nm = h.strip() or f"col {i}"
-            opts.append(f'<option value="col:{i}"'
-                        + (' selected' if cur_key == f'col:{i}' else '') + f'>{esc(nm)}</option>')
-    return ('<select data-bind="paramSel" data-on:change="@post(\'/api/paramview\')" '
-            'title="Show the weighted per-cell mean of this parameter on the current MAP × RPM grid">'
-            + ''.join(opts) + '</select>')
+        opts.append('<optgroup label="log columns">')
+        opts += [opt(f'col:{i}', h.strip() or f"column {i + 1}") for i, h in enumerate(STATE.logs[0].header)]
+        opts.append('</optgroup>')
+    return (f'<select class="{"active" if key else ""}" data-bind="paramSel" data-on:change="@post(\'/api/paramview\')" '
+            'title="Show the average of a logged channel per map cell">' + ''.join(opts) + '</select>')
 
 
-def table_frag(t):
-    """The 16x16 grid page for table index t."""
+def _minimap(t):
+    """16x16 thumbnail of the change per cell (grey = data, but not tuned)."""
     tun = STATE.tuner
-    td = tun.tables[t]
-    facs = tun.factors(STATE._last_smoothing)
-    hit = tun.W[t] >= STATE._last_min_samples
-    d = {'rpm_ax': tun.rpm_ax, 'map_ax': tun.map_ax,
-         'orig': tun.orig[t], 'new': tun.new[t], 'fac': facs[t],
-         'W': tun.W[t], 'hit': hit,
-         'vmax': STATE._last_max_change / 100.0,
-         'wmax': max(float(tun.W[t].max()), 1.0),
-         'mode': STATE.view_mode}
-    cols = ''.join(f'<th>{int(v)}</th>' for v in tun.rpm_ax)
-    rows = []
-    for rr in range(len(tun.map_ax)):
-        cells = ''.join(cell_html(rr, cc, d) for cc in range(len(tun.rpm_ax)))
-        rows.append(f'<tr><th>{tun.map_ax[rr]:.0f}</th>{cells}</tr>')
-    ts = tun.table_stats[t]
-    short = td.description.split(' - ')[-1].strip() if td.description else td.title
-    head = (f"{esc(short)} · {ts['samples']:.0f} samples · {ts['tuned']}/{td.rows*td.cols} "
-            f"cells tuned · Δ {ts['dmin']*100:+.1f}…{ts['dmax']*100:+.1f}%")
-    return (f'<div class="tabhead">{head}</div>'
-            f'<table class="ve"><tr><th class="corner">kPa\\rpm</th>{cols}</tr>{"".join(rows)}</table>')
+    W, new, old = tun.W[t], tun.new_raw[t], tun.orig_raw[t]
+    vmax, mins = STATE.params['maxChange'] / 100.0, STATE.params['minSamples']
+    rects = []
+    for r, c in zip(*np.nonzero(W > 0)):
+        d = new[r, c] / old[r, c] - 1.0 if old[r, c] else 0.0
+        col = css(heat_bg(d, vmax)) if W[r, c] >= mins and d else '#48505d' if W[r, c] >= mins else '#2f3641'
+        rects.append(f'<rect x="{c}" y="{r}" width="1" height="1" fill="{col}"/>')
+    rows, cols = W.shape
+    return (f'<svg viewBox="0 0 {cols} {rows}" preserveAspectRatio="none" shape-rendering="crispEdges" '
+            f'aria-hidden="true">{"".join(rects)}</svg>')
+
+
+def banners_frag():
+    out = []
+    used = reused_logs()
+    if used:
+        names = ', '.join(esc(n) for n in used)
+        out.append(('bad', f'<b>{names}</b> was already used to tune this binary. Applying the same log again '
+                           'corrects the same error twice. Load the original binary, or record a new log. '
+                           + ('Saving was unlocked by you.' if STATE.reuse_ack else
+                              f'<button class="linkbtn" {_post("/api/ack-reuse")}>Unlock saving anyway</button>')))
+    else:
+        old = older_logs()
+        if old:
+            more = f' and {len(old) - 1} more' if len(old) > 1 else ''
+            out.append(('warn', f'<b>{esc(old[0])}</b>{more} is older than the binary file. If it was recorded with an '
+                                'earlier tune, its corrections may already be in there. Only use logs recorded '
+                                'with exactly this binary.'))
+    out += STATE.notes
+    order = {'bad': 0, 'warn': 1, 'info': 2}
+    icon = {'bad': '!', 'warn': '!', 'info': 'i'}
+    return ''.join(f'<div class="banner {lvl}"><i>{icon[lvl]}</i><div>{txt}</div></div>'
+                   for lvl, txt in sorted(out, key=lambda n: order[n[0]]))
 
 
 def overview_frag():
     tun = STATE.tuner
     st = tun.stats
-    mode_txt = {'afr': 'wideband AFR vs target',
-                'afr+trim': 'wideband AFR + fuel trims (trims priority — AFR where trims are 0)',
-                'trim': 'fuel trims only (lambda disabled)'}[STATE.corr_mode]
-    if STATE.corr_mode != 'trim':
-        mode_txt += f" · wideband logged in {'lambda (stoich ' + format(STATE.stoich, '.2f') + ')' if STATE.units == 'lambda' else 'AFR'}"
-    reasons = " · ".join(f"{esc(k)}: {v:,}" for k, v in st['reasons'].items() if v) or "none"
-    rows = []
+    total = max(st['total'], 1)
+    ncells = sum(td.rows * td.cols for td in tun.tables)
+    tuned = sum(ts['tuned'] for ts in tun.table_stats)
+    changes = [np.abs(n / np.maximum(o, 1) - 1.0)[(w >= STATE.params['minSamples']) & (o > 0)]
+               for n, o, w in zip(tun.new_raw, tun.orig_raw, tun.W)]
+    changes = np.concatenate(changes) if changes else np.zeros(0)
+    mean = float(changes.mean()) * 100 if changes.size else 0.0
+    limit = STATE.params['maxChange'] / 100.0
+    capped = int((changes >= limit - 0.004).sum()) if limit else 0
+    if not changes.size:
+        verdict = 'nothing tuned yet'
+    elif mean < 3:
+        verdict = 'close to target'
+    else:
+        verdict = 'keep iterating until below 3%'
+    tiles = [
+        (f"{100.0 * st['used'] / total:.0f}%", 'samples used', f"{st['used']:,} of {st['total']:,}"),
+        (f"{tuned:,}", 'cells tuned', f"{100.0 * tuned / max(ncells, 1):.0f}% of {ncells:,}"),
+        (f"{mean:.1f}%", 'average change', verdict),
+        (f"{capped}", 'cells at the limit', f"capped at ±{STATE.params['maxChange']:g}%"),
+    ]
+    tiles = ''.join(f'<div class="tile"><b>{v}</b><span>{k}</span><small>{sub}</small></div>' for v, k, sub in tiles)
+
+    maps = []
     for t, td in enumerate(tun.tables):
         ts = tun.table_stats[t]
-        warn = ' class="warn"' if ts['samples'] == 0 else ''
-        rows.append(
-            f'<tr{warn}><td>VE {t+1}</td><td class="desc">{esc(td.description or "—")}</td>'
-            f'<td>{ts["samples"]:.0f}</td><td>{ts["hit"]}</td><td>{ts["tuned"]}</td>'
-            f'<td>{ts["fac_mean"]:.3f}</td>'
-            f'<td>{ts["dmin"]*100:+.0f}…{ts["dmax"]*100:+.0f}%</td></tr>')
-    empty = [f"VE {t+1}" for t, ts in enumerate(tun.table_stats) if ts['samples'] == 0]
-    empty_txt = (f'No log coverage: {", ".join(empty)} — drive more / different VANOS conditions.'
-                 if empty else 'All tables have log coverage.')
+        info = (f"{ts['tuned']} cells · {ts['dmin'] * 100:+.0f} … {ts['dmax'] * 100:+.0f}%" if ts['tuned']
+                else 'too few samples' if ts['samples'] else 'no log coverage')
+        maps.append(f'<button class="mini{"" if ts["samples"] else " empty"}" {_post(f"/api/view/{t + 1}")} '
+                    f'title="{esc(td.description or td.title)}"><span><b>VE {t + 1}</b>'
+                    f'<small>{info}</small></span>{_minimap(t)}</button>')
+
+    bars = []
+    for k, v in sorted(st['reasons'].items(), key=lambda kv: -kv[1]):
+        if v:
+            pct = 100.0 * v / total
+            bars.append(f'<div class="bar"><span title="{esc(k)}">{esc(k)}</span><div><i style="width:{max(pct, 0.5):.1f}%"></i></div>'
+                        f'<small>{v:,} · {pct:.1f}%</small></div>')
     return f"""
-<div class="card">
-  <b>{st['used']:,}</b> of {st['total']:,} log samples used
-  ({100.0 * st['used'] / max(st['total'], 1):.1f}%) · correction source: {esc(mode_txt)}<br>
-  <span class="dim">excluded — {reasons}</span>
-</div>
-<table class="stats">
-<tr><th>Table</th><th>Description</th><th>Samples</th><th>Cells w/ data</th>
-<th>Cells tuned</th><th>Mean factor</th><th>Δ range</th></tr>
-{''.join(rows)}
-</table>
-<div class="card dim">{esc(empty_txt)}</div>
-<div class="card">
-  <b>3D histogram — VANOS table × MAP × RPM</b><br>
-  <span class="dim">Each sample is attributed by the active VE table channel (fractional values
-  blend between adjacent tables, matching the ECU's interpolation across valve-overlap steps)
-  and spread bilinearly over the four surrounding MAP × RPM cells — a weighted 3D histogram.
-  Per-cell factor = weighted mean of the correction source; new VE = original ×
-  (1 + strength × (factor − 1)), clamped to ± max change and table limits.
-  Red = was lean (fuel added), blue = was rich (fuel removed). Iterate until |Δ| &lt; ~3%.</span>
-  <div class="small dim" style="margin-top:6px">
-  VE only scales the modelled load from the MAF/intake model — if that model is off, VE
-  corrections will look inconsistent no matter what. Injection temperature corrections also skew
-  resulting VE if you tuned at a different IAT (strongest near idle) — use the Parameter dropdown
-  (intake air temp) to spot those cells.</div>
-  <div class="mono dim">RPM: {' '.join(f'{int(v)}' for v in tun.rpm_ax)}<br>
-  MAP kPa: {' '.join(f'{v:.0f}' for v in tun.map_ax)}</div>
-</div>"""
+<div class="tiles">{tiles}</div>
+<h3>Tables <span class="dim">— rpm to the right, pressure downwards; click to open</span></h3>
+<div class="minis">{''.join(maps)}</div>
+<h3>Excluded samples</h3>
+<div class="panel bars">{''.join(bars) or '<span class="dim">none</span>'}</div>
+<details class="panel"><summary>How the numbers are made</summary>
+<p>Each sample goes to the table given by the <i>active VE table</i> channel; 4.3 means 70% VE 4 and 30% VE 5,
+matching the ECU's own interpolation. Within a table it is spread over the four surrounding cells.</p>
+<p>The factor of a cell is the weighted mean of its samples. New VE = original × (1 + strength × (factor − 1)),
+limited to the maximum change and the range of the table.</p>
+<p>Corrections that never settle usually come from somewhere else: injector data, intake air temperature
+(compare it with the log channel view) or exhaust leaks ahead of the wideband.</p></details>"""
 
 
-def main_frag(sig=None):
-    """Results area: overview pinned on top, then a tab row (Show all / VE 1..N)
-    and the selected table(s) underneath."""
+def empty_frag():
+    """Start page: what is needed, what is there, what to do next."""
+    miss = missing_channels() if STATE.logs else []
+    n = len(STATE.logs)
+    cards = []
+    for num, kind, title, text, done in (
+            (1, 'xdf', 'Definition', 'The MS43X001 XDF file, 512K or 64K to match your binary.',
+             _base(STATE.xdf_path) if STATE.ve_tables else ''),
+            (2, 'bin', 'Binary', 'The ROM that was on the ECU while logging.',
+             _base(STATE.bin_path) if STATE.bin_data is not None else ''),
+            (3, 'log', 'Datalogs', 'CSV or TunerPro XDL with RPM, MAP, active VE table, AFR and AFR target.',
+             f'{n} log{"s" if n != 1 else ""} · {sum(lg.rows for lg in STATE.logs):,} rows' if n else '')):
+        cards.append(f'<div class="start{" done" if done else ""}"><i>{"✓" if done else num}</i><b>{title}</b>'
+                     f'<span>{done or text}</span>'
+                     f'{_picker(kind, ("Add more…" if kind == "log" else "Replace…") if done else "Choose file…", "btn" + ("" if done else " accent"))}</div>')
+    if STATE.last_error:
+        cta = f'<div class="banner bad"><i>!</i><div>{esc(STATE.last_error)}</div></div>'
+    elif miss:
+        cta = ('<div class="banner warn"><i>!</i><div>These channels were not found in the log: '
+               f'<b>{esc(", ".join(miss))}</b>. Assign them under <a href="#sec-channels">Channel mapping</a>.</div></div>')
+    elif ready():
+        cta = (f'<div class="cta"><button class="btn accent big" {_post("/api/analyze")}>Analyze logs</button>'
+               '<span class="dim">Everything is in place. Nothing is changed until you save.</span></div>')
+    else:
+        cta = '<p class="dim">Drop files anywhere on this page, all at once if you like.</p>'
+    privacy = ('<p class="dim small">Files stay in the memory of your session and are never written to the server’s disk. '
+               'They are discarded after 24 hours without use.</p>' if WEB_MODE else '')
+    return (f'<div class="empty"><h1>Correct your VE tables from datalogs</h1>'
+            f'<p class="dim">Compares the measured mixture with the target for every cell of the eight MAP-based '
+            f'VE tables and writes a corrected binary.</p><div class="starts">{"".join(cards)}</div>{cta}{privacy}</div>')
+
+
+def main_frag():
+    """Results: table navigation, view controls and the selected content."""
     if not STATE.analysis_valid:
-        err = f'<div class="placeholder"><div>{esc(STATE.last_error)}<br><br>No analysis yet — add a definition, binary and logs, then press <b>Analyze</b>.</div></div>' \
-            if STATE.last_error else \
-            '<div class="placeholder">No analysis yet — add a definition, binary and logs, ' \
-            'then press <b>Analyze</b>.</div>'
-        return err
+        return empty_frag()
     tun = STATE.tuner
-    t = STATE.show_table                      # 0 = show all, 1..N = single VE table
+    t = STATE.show_table
 
-    # ---- toolbar: view mode + parameter + legend (applies to all tabs) ----
+    def tab(val, label, ident, extra=''):
+        cur = ' aria-current="true"' if t == val else ''
+        return f'<button class="tabnav{" active" if t == val else ""}" id="{ident}"{cur} {_post(f"/api/view/{val}")}>{label}{extra}</button>'
+    tabs = [tab(OVERVIEW, 'Overview', 'tab-ov'), tab(ALL_TABLES, 'All tables', 'tab-all')]
+    for i, ts in enumerate(tun.table_stats):
+        share = 100.0 * ts['tuned'] / max(tun.tables[i].rows * tun.tables[i].cols, 1)
+        tabs.append(tab(i + 1, f'VE {i + 1}', f'tab{i + 1}',
+                        f'<span class="cov" title="{ts["tuned"]} cells tuned"><i style="width:{share:.0f}%"></i></span>'))
+    nav = f'<nav class="tabbar" id="tabbar" aria-label="Tables">{"".join(tabs)}</nav>'
+    if t == OVERVIEW:
+        return f'{nav}<div class="tabcontent">{banners_frag()}{overview_frag()}</div>'
+
+    pv = STATE.param_view
     vbtns = ''.join(
-        f'<button class="seg mini{" active" if (STATE.view_mode == m and STATE.param_view is None) else ""}" '
-        f'data-on:click="@post(\'/api/viewmode/{i}\')">{lbl}</button>'
-        for i, (m, lbl) in enumerate(zip(VIEW_MODES,
-                                         ('Tuned VE', 'Original', 'Δ %', 'Factor', 'Samples'))))
-    if STATE.param_view == 'samples' or (STATE.param_view is None and STATE.view_mode == 'samples'):
-        wmax = max(float(tun.W.max() if tun.W.size else 1.0), 1.0)
-        legend = (f'<div class="legendbar"><span>0</span>'
-                  f'<div class="grad grad-count"></div><span>{wmax:.0f}</span></div>')
-    elif STATE.param_view is not None:
+        f'<button class="seg{" active" if STATE.view_mode == m and pv is None else ""}" '
+        f'{_post(f"/api/viewmode/{i}")}>{lbl}</button>'
+        for i, (m, lbl) in enumerate(zip(VIEW_MODES, VIEW_LABELS)))
+    lim = STATE.params['maxChange']
+    if pv is not None:
         legend = ''
+    elif STATE.view_mode == 'samples':
+        legend = (f'<div class="legendbar"><span>0</span><div class="grad grad-count"></div>'
+                  f'<span>{max(float(tun.W.max()), 1.0):.0f}</span></div>')
     else:
-        legend = (f'<div class="legendbar"><span>-{STATE._last_max_change:.0f}%</span>'
-                  f'<div class="grad"></div><span>+{STATE._last_max_change:.0f}%</span></div>')
-    toolbar = (f'<div class="toolbar"><span class="dim">View:</span><span class="segrow">{vbtns}</span>'
-               f'<span class="dim">Parameter:</span>{param_select_frag()}'
-               f'{legend}</div>')
+        legend = (f'<div class="legendbar" title="blue: was rich, VE lowered · red: was lean, VE raised">'
+                  f'<span>rich −{lim:g}%</span><div class="grad"></div><span>+{lim:g}% lean</span></div>')
+    toolbar = (f'<div class="toolbar"><span class="segrow">{vbtns}</span>{param_select_frag()}{legend}</div>')
 
-    # ---- tab row: Show all + VE 1..N ----
-    tabs = [f'<button class="tabnav{" active" if t == 0 else ""}" id="taball" '
-            f'data-on:click="@post(\'/api/view/0\')">Show all</button>']
-    for i in range(len(tun.tables)):
-        active = ' active' if i + 1 == t else ''
-        samples = tun.table_stats[i]['samples']
-        dot = '' if samples else ' <span class="dim">○</span>'
-        tabs.append(f'<button class="tabnav{active}" id="tab{i + 1}" '
-                    f'data-on:click="@post(\'/api/view/{i + 1}\')">'
-                    f'VE {i + 1}{dot}</button>')
-
-    # ---- content: one table or all stacked ----
-    if t == 0:
-        body = ''.join(f'<div class="vecard">{table_frag(i)}</div>'
-                       for i in range(len(tun.tables)))
-        content = f'<div class="alltables">{body}</div>'
+    which = list(range(len(tun.tables))) if t == ALL_TABLES else [min(t, len(tun.tables)) - 1]
+    blank = []
+    if t == ALL_TABLES and (pv is not None or STATE.view_mode not in ('tuned', 'orig')):
+        # tables without a single sample would only be screens full of dots
+        blank = [i for i in which if not tun.table_stats[i]['samples']]
+        which = [i for i in which if i not in blank]
+    if pv is not None:
+        pa = _param_arrays()
+        body = ([param_grid_frag(i, pa) for i in which] if pa is not None else
+                ['<div class="dim">There is no data for this channel with the current settings.</div>'])
     else:
-        content = (param_grid_frag(t - 1) if STATE.param_view is not None
-                   else table_frag(t - 1))
-
-    overview = (f'<details class="ovw" open><summary>Overview · '
-                f'{tun.stats["used"]:,} of {tun.stats["total"]:,} samples used · '
-                f'{STATE.corr_mode} mode'
-                f'<span class="dim"> — click to collapse</span></summary>'
-                f'{overview_frag()}</details>')
-
-    return (f'{overview}{toolbar}'
-            f'<div class="tabbar" id="tabbar">{"".join(tabs)}</div>'
-            f'<div class="tabcontent">{content}</div>')
+        facs = tun.factors(STATE.params['smoothing'])
+        body = [table_frag(i, facs) for i in which]
+    severe = banners_frag() if reused_logs() or not tun.stats['used'] else ''
+    return (f'{nav}{toolbar}<div class="tabcontent">{severe}'
+            + ''.join(f'<section class="vecard">{b}</section>' for b in body)
+            + (f'<p class="dim">No log coverage: {", ".join(f"VE {i + 1}" for i in blank)}</p>' if blank else '')
+            + '</div>')
 
 
+def output_frag():
+    """Save buttons: browser downloads in web mode, native Save As on the desktop."""
+    if WEB_MODE:
+        return ('<a class="btn" href="/api/download/report" download data-class:off="!$hasAnalysis">Report</a>'
+                '<a class="btn good" href="/api/download/bin" download data-class:off="!$canSave">Download tuned .bin</a>')
+    return (f'<button class="btn" data-attr:disabled="!$hasAnalysis" {_post("/api/save/report")}>Report…</button>'
+            f'<button class="btn good" data-attr:disabled="!$canSave" {_post("/api/save/bin")}>Save tuned .bin…</button>')
+
+
+def path_rows(kind):
+    """Desktop only: type a path instead of browsing."""
+    if WEB_MODE:
+        return ''
+    if kind == 'files':
+        return ('<details class="sub"><summary>Enter a path</summary>'
+                '<div class="row"><input type="text" data-bind="xdfPath" aria-label="XDF path" placeholder=".xdf path (empty: file next to the program)" spellcheck="false">'
+                f'<button class="btn mini" {_post("/api/xdf")}>Load</button></div>'
+                '<div class="row"><input type="text" data-bind="binPath" aria-label="Binary path" placeholder=".bin path (empty: file next to the program)" spellcheck="false">'
+                f'<button class="btn mini" {_post("/api/bin")}>Load</button></div></details>')
+    return ('<details class="sub"><summary>Enter paths</summary>'
+            '<div class="row"><textarea data-bind="logPath" rows="2" aria-label="Log paths" placeholder="CSV or XDL paths, one per line" spellcheck="false"></textarea>'
+            f'<button class="btn mini" {_post("/api/logs/add")}>Add</button></div></details>')
+
+
+# -----------------------------------------------------------------------------
+# server-sent updates
+# -----------------------------------------------------------------------------
+def _header_hash():
+    """Short fingerprint of the current log's column layout."""
+    if not STATE.logs:
+        return ''
+    return hashlib.md5('\x00'.join(h.strip() for h in STATE.logs[0].header)
+                       .encode('utf-8', 'replace')).hexdigest()[:8]
+
+
+def base_signals():
+    return {'ready': ready(), 'hasAnalysis': STATE.analysis_valid, 'canSave': can_save()}
+
+
+def channel_signals():
+    """Selects bind to signals, and an existing signal beats the rendered
+    <option selected>. They must be sent along with every re-render, or a new
+    log would inherit the column numbers of the previous one."""
+    return {'channelsLog': _header_hash(),
+            'channels': {k: str(-1 if STATE.channels.get(k) is None else STATE.channels[k])
+                         for k in CHANNEL_KEYS}}
+
+
+def rule_signals():
+    return {'rules': {str(i): {'col': str(r['col']), 'op': r['op'], 'val': r['value']}
+                      for i, r in enumerate(STATE.rules)}}
+
+
+def page_signals():
+    """Initial signals: a reloaded page has to match the server's state."""
+    return {'xdfPath': '', 'binPath': '', 'logPath': '', 'params': STATE.params,
+            'paramSel': _param_key(), 'busy': False, 'estimating': False,
+            **base_signals(), **channel_signals(), **rule_signals()}
+
+
+FRAGMENTS = {
+    'files': [('#filerows', filerows_frag), ('#recents', recents_frag)],
+    'logs': [('#loglist', loglist_frag), ('#chanmap', chanmap_frag), ('#mapunit', mapunit_frag)],
+    'source': [('#corrmode', corrmode_frag), ('#optsrow', optsrow_frag)],
+    'rules': [('#rulesfrag', rules_frag)],
+    'main': [('#main', main_frag)],
+}
+
+
+def _patch(html_, selector):
+    return SSE.patch_elements(html_, selector=selector, mode='inner')
+
+
+def updates(*groups, **signals):
+    """Response that re-renders the given fragment groups plus the status areas.
+    Signals go first so that freshly rendered inputs bind to current values."""
+    sig = {**base_signals(), **signals}
+    if 'logs' in groups:
+        sig.update(channel_signals())
+    if 'rules' in groups:
+        sig.update(rule_signals())
+    if 'main' in groups:
+        sig['paramSel'] = _param_key()
+    events = [SSE.patch_signals(sig)]
+    for g in groups:
+        events += [_patch(render(), sel) for sel, render in FRAGMENTS[g]]
+    events += [_patch(steps_frag(), '#steps'), _patch(msglog_frag(), '#msglog'),
+               _patch(lastmsg_frag(), '#lastmsg')]
+    events += [_patch(txt, f'#b-{key}') for key, txt in badges().items()]
+    if STATE.toasts:
+        events.append(_patch(''.join(f'<div class="toast">{esc(m)}</div>' for m in STATE.toasts), '#toasts'))
+        STATE.toasts = []
+    return DatastarResponse(events)
+
+
+def everything(**signals):
+    return updates(*FRAGMENTS, **{**signals, 'params': STATE.params})
+
+
+# -----------------------------------------------------------------------------
 # FastAPI app
 # -----------------------------------------------------------------------------
-app = FastAPI(title=APP_NAME)
+app = FastAPI(title=APP_NAME, docs_url=None, redoc_url=None, openapi_url=None)
 
 # -----------------------------------------------------------------------------
 # browser sessions (web mode only): one AppState per browser, held in RAM.
 # A `ve_sid` cookie identifies the session; nothing is persisted anywhere —
-# closing the tab (or 24 h idle / server restart) discards all state, and
-# uploaded ROMs/logs never touch the server's disk.
+# 24 h idle / server restart discards all state, and uploaded ROMs/logs never
+# touch the server's disk.
 # -----------------------------------------------------------------------------
-if WEB_MODE:
-    _SESSIONS = collections.OrderedDict()      # sid -> (AppState, last_used)
-    _SESSIONS_LOCK = threading.Lock()
-    MAX_SESSIONS = 16
-    SESSION_TTL = 24 * 3600
+_SESSIONS = collections.OrderedDict()      # sid -> [AppState, last_used]
+_SESSIONS_LOCK = threading.Lock()
+MAX_SESSIONS = int(os.environ.get('VE_MAX_SESSIONS', '16'))     # sessions holding files
+MAX_EMPTY_SESSIONS = 200                                        # visitors without files
+SESSION_TTL = 24 * 3600
 
-    @app.middleware("http")
-    async def _session_middleware(request, call_next):
-        sid = request.cookies.get('ve_sid') or ''
-        set_cookie = False
-        if not sid:
-            sid = secrets.token_urlsafe(18)
-            set_cookie = True
-        now = time.time()
-        with _SESSIONS_LOCK:
-            for k in [k for k, (_, ts) in _SESSIONS.items() if now - ts > SESSION_TTL]:
-                del _SESSIONS[k]
-            ent = _SESSIONS.get(sid)
-            if ent is None:
-                while len(_SESSIONS) >= MAX_SESSIONS:
-                    _SESSIONS.popitem(last=False)
-                ent = (AppState(), now)
-            else:
-                ent = (ent[0], now)
-            _SESSIONS[sid] = ent
+# requests that never need a session (health probes must not create any: they
+# carry no cookie and would push real users out of the LRU)
+_STATELESS = ('/static/', '/healthz', '/favicon.ico', '/robots.txt')
+# these wait for a dialog or an upload and take the state lock themselves
+_SELF_LOCKING = ('/api/pick/', '/api/save/', '/api/upload')
+
+
+def _purge_expired():
+    now = time.time()
+    for k in [k for k, (_, ts) in _SESSIONS.items() if now - ts > SESSION_TTL]:
+        del _SESSIONS[k]
+
+
+def _evict_sessions(keep):
+    """Drop expired sessions, then the oldest ones beyond the limits. Visitors
+    without files never push out somebody who has loaded some."""
+    _purge_expired()
+    empty = [k for k, (st, _) in _SESSIONS.items() if k != keep and not st.has_data()]
+    for k in empty[:max(0, len(empty) - MAX_EMPTY_SESSIONS)]:
+        del _SESSIONS[k]
+    full = [k for k, (st, _) in _SESSIONS.items() if st.has_data()]
+    room = MAX_SESSIONS - (keep in full)
+    full = [k for k in full if k != keep]
+    total = sum(st.mem_bytes() for st, _ in _SESSIONS.values())
+    while full and (len(full) > room or total > MAX_TOTAL_BYTES):
+        k = full.pop(0)
+        total -= _SESSIONS.pop(k)[0].mem_bytes()
+
+
+def _session_state(request):
+    """(state, new cookie value or None) for this request."""
+    if not WEB_MODE:
+        return _DEFAULT_STATE, None
+    sid = request.cookies.get('ve_sid') or ''
+    with _SESSIONS_LOCK:
+        if sid in _SESSIONS:
+            _SESSIONS[sid][1] = time.time()
             _SESSIONS.move_to_end(sid)
-        tok = _STATE_CTX.set(ent[0])
-        try:
+            return _SESSIONS[sid][0], None
+        # only opening the page or posting starts a session
+        if request.url.path != '/' and request.method != 'POST':
+            return AppState(), None
+        sid = secrets.token_urlsafe(18)
+        _SESSIONS[sid] = [AppState(), time.time()]
+        _evict_sessions(sid)
+        return _SESSIONS[sid][0], sid
+
+
+@app.middleware("http")
+async def _session_middleware(request, call_next):
+    path = request.url.path
+    if path.startswith(_STATELESS):
+        return await call_next(request)
+    state, new_sid = _session_state(request)
+    tok = _STATE_CTX.set(state)
+    try:
+        if request.method == 'POST' and not path.startswith(_SELF_LOCKING):
+            async with state.alock:
+                resp = await call_next(request)
+        else:
             resp = await call_next(request)
-        finally:
-            _STATE_CTX.reset(tok)
-        if set_cookie:
-            resp.set_cookie('ve_sid', sid, max_age=7 * 86400,
-                            httponly=True, samesite='lax')
-        return resp
+    finally:
+        _STATE_CTX.reset(tok)
+    resp.headers['Cache-Control'] = 'no-store'
+    if new_sid:
+        resp.set_cookie('ve_sid', new_sid, max_age=7 * 86400, httponly=True, samesite='lax',
+                        secure=request.headers.get('x-forwarded-proto') == 'https')
+    return resp
+
+
 app.mount("/static", StaticFiles(directory=resource_path("web/static")), name="static")
 
-# view state kept server-side (authoritative)
-# (session defaults now live in AppState.__init__ so every browser session
-#  starts from the same baseline)
+
+@app.get("/healthz")
+def healthz():
+    """Container probe; its regular calls also make sure that data of idle
+    sessions is dropped on time when nobody else visits."""
+    with _SESSIONS_LOCK:
+        _purge_expired()
+    return {"status": "ok", "version": APP_VERSION}
 
 
-def file_input_rows():
-    """Card 1/2 input rows: path fields + native pickers on the desktop,
-    browser upload buttons in web mode."""
-    if not WEB_MODE:
-        return (
-            '<div class="row"><input type="text" data-bind="xdfPath" placeholder="or type a .xdf path" spellcheck="false">'
-            '<button class="btn" data-on:click="@post(\'/api/pick/xdf\')">📁 Browse…</button>'
-            '<button class="btn" data-on:click="@post(\'/api/xdf\')">Load</button></div>',
-            '<div class="row"><input type="text" data-bind="binPath" placeholder="or type a .bin path" spellcheck="false">'
-            '<button class="btn" data-on:click="@post(\'/api/pick/bin\')">📁 Browse…</button>'
-            '<button class="btn" data-on:click="@post(\'/api/bin\')">Load</button></div>',
-            '<div class="row"><textarea data-bind="logPath" rows="2" placeholder="or type CSV or XDL log path(s) — one per line" spellcheck="false"></textarea>'
-            '<button class="btn" data-on:click="@post(\'/api/pick/logs\')">📁 Browse…</button>'
-            '<button class="btn" data-on:click="@post(\'/api/logs/add\')">Add</button></div>',
-        )
-    return (
-        '<div class="row"><button class="btn wide" data-on:click="uploadPick(\'xdf\')">📁 Upload .xdf…</button></div>',
-        '<div class="row"><button class="btn wide" data-on:click="uploadPick(\'bin\')">📁 Upload .bin…</button></div>',
-        '<div class="row"><button class="btn wide" data-on:click="uploadPick(\'log\')">📁 Upload CSV or XDL log(s)…</button></div>',
-    )
-
-
-def output_rows_frag():
-    """Output buttons: native Save As on the desktop, browser downloads in web mode."""
-    if WEB_MODE:
-        return ('<div class="row"><a class="btn accent wide" href="/api/download/bin" download '
-                'data-class:off="!$hasAnalysis">Download tuned binary</a></div>'
-                '<div class="row"><a class="btn wide" href="/api/download/report" '
-                'data-class:off="!$hasAnalysis">Download CSV report</a></div>')
-    return ('<div class="row"><button class="btn accent wide" data-on:click="@post(\'/api/save/bin\')" '
-            'data-attr:disabled="!$hasAnalysis">Save tuned binary…</button></div>'
-            '<div class="row"><button class="btn wide" data-on:click="@post(\'/api/save/report\')" '
-            'data-attr:disabled="!$hasAnalysis">Save CSV report…</button></div>')
-
-
-@app.get("/", response_class=HTMLResponse)
+@app.api_route("/", methods=["GET", "HEAD"], response_class=HTMLResponse)
 def index():
     try:
         with open(resource_path("web/index.html"), "r", encoding="utf-8") as f:
-            html = f.read()
+            page = f.read()
     except OSError:
         return HTMLResponse("<h1>web/index.html missing</h1>", status_code=500)
-    xdfrow, binrow, logrow = file_input_rows()
-    for marker, frag in (("statusbar", statusbar_frag()), ("loglist", loglist_frag()),
-                         ("chanmap", chanmap_frag()), ("optsrow", optsrow_frag()),
-                         ("corrmode", corrmode_frag()), ("recents", recents_frag()),
-                         ("rulesfrag", rules_frag()),
-                         ("xdfrow", xdfrow), ("binrow", binrow), ("logrow", logrow),
-                         ("outrows", output_rows_frag()),
-                         ("main", main_frag()), ("msglog", msglog_frag())):
-        html = html.replace(f"<!--SERVER:{marker}-->", frag)
-    return HTMLResponse(html)
+    frags = {'signals': esc(json.dumps(page_signals())), 'version': APP_VERSION,
+             'steps': steps_frag(), 'output': output_frag(),
+             'pathfiles': path_rows('files'), 'pathlogs': path_rows('logs'),
+             'addlogs': _picker('log', 'Add logs…', 'btn wide'),
+             'msglog': msglog_frag(), 'lastmsg': lastmsg_frag()}
+    frags.update({f'b-{k}': v for k, v in badges().items()})
+    for group in FRAGMENTS.values():
+        frags.update({sel[1:]: render() for sel, render in group})
+    # one pass over the template: fragment contents are never scanned again
+    return HTMLResponse(re.sub(r'<!--SERVER:([\w-]+)-->',
+                               lambda m: frags.get(m.group(1), ''), page))
 
 
 @app.get("/favicon.ico")
@@ -1251,294 +1671,37 @@ def favicon():
     return FileResponse(p) if os.path.exists(p) else Response(status_code=204)
 
 
-@app.get("/api/recents")
-def get_recents():
-    return ds(SSE.patch_elements(recents_frag(), selector='#recents', mode='inner'))
-
-
-def _sig(signals):
-    return signals or {}
-
-
-def _corr(sig):
-    return STATE.corr_mode
-
-
-def _state_signals(sig=None):
-    return SSE.patch_signals({
-        'hasXdf': bool(STATE.ve_tables),
-        'hasBin': STATE.bin_data is not None,
-        'hasLogs': bool(STATE.logs),
-        'channelsOk': channels_ok(STATE.corr_mode),
-        'hasAnalysis': STATE.analysis_valid,
-    })
-
-
-@app.get("/api/debug")
-def api_debug():
-    out = {"param_view": repr(STATE.param_view),
-           "analysis_valid": STATE.analysis_valid,
-           "units": STATE.units,
-           "rules": STATE.rules}
-    tun = STATE.tuner
-    out["has_stored"] = getattr(tun, "stored", None) is not None
-    if getattr(tun, "stored", None):
-        out["mask_sum"] = int(tun.stored["mask"].sum())
-    pa = _param_arrays()
-    out["param_arrays"] = "None" if pa is None else f"OK label={pa[2]!r} cells={int((pa[1] > 0).sum())}"
-    return out
-
-
-@app.post("/api/recent/{kind}/{i}")
-async def recent_load(kind: str, i: int, signals: dict = Depends(read_signals)):
-    _sync_channels(_sig(signals))
-    lst = STATE.recent.get(kind, [])
-    if kind not in ('xdf', 'bin', 'log') or not (0 <= i < len(lst)):
-        return ds(*msg_events())
-    name = lst[i]
-    if WEB_MODE:
-        data = STATE.session_file(kind, name)
-        if data is None:
-            STATE.log(f"!! {name} is no longer in this session's memory — upload it again.")
-            return ds(*msg_events(
-                SSE.patch_elements(recents_frag(), selector='#recents', mode='inner')))
-        if kind == 'xdf':
-            load_xdf(name=name, data=data)
-        elif kind == 'bin':
-            load_bin(name=name, data=data)
-        else:
-            add_log_files([(name, data)])
-        return _def_events()
-    path = name
-    if not os.path.isfile(path):
+# -----------------------------------------------------------------------------
+# client input
+# -----------------------------------------------------------------------------
+def _sync(signals):
+    """Take over the settings the browser sent. Returns (signals, corrections):
+    corrections are values that had to be limited, to be shown to the user."""
+    sig = signals or {}
+    _sync_channels(sig)
+    raw, fixed = sig.get('params') or {}, {}
+    for key, default in PARAM_DEFAULTS.items():
+        if key not in raw:
+            continue
+        v = raw[key]
+        if isinstance(default, bool):
+            STATE.params[key] = v.lower() in ('true', '1', 'on') if isinstance(v, str) else bool(v)
+            continue
         try:
-            lst.remove(path)
-        except ValueError:
-            pass
-        STATE.save_store()
-        STATE.log(f"!! Recent file no longer exists: {path}")
-        return ds(*msg_events(
-            SSE.patch_elements(recents_frag(), selector='#recents', mode='inner')))
-    if kind == 'xdf':
-        load_xdf(path)
-    elif kind == 'bin':
-        load_bin(path)
-    else:
-        add_log_paths([path])
-    return _def_events()
-
-
-def _def_events(*extra_events):
-    """Patches after any definition/binary/log change."""
-    return ds(*msg_events(
-        SSE.patch_elements(recents_frag(), selector='#recents', mode='inner'),
-        SSE.patch_elements(definfo_frag(), selector='#definfo', mode='inner'),
-        SSE.patch_elements(loglist_frag(), selector='#loglist', mode='inner'),
-        SSE.patch_elements(chanmap_frag(), selector='#chanmap', mode='inner'),
-        SSE.patch_elements(optsrow_frag(), selector='#optsrow', mode='inner'),
-        SSE.patch_elements(rules_frag(), selector='#rulesfrag', mode='inner'),
-        SSE.patch_elements(statusbar_frag(), selector='#statusbar', mode='inner'),
-        _state_signals(), *extra_events))
-
-
-def _load_path_or_nearby(signals, key, extension, selected_path, loader):
-    path = (signals.get(key) or '').strip().strip('"').strip()
-    if path:
-        loader(path)
-        return _def_events()
-    if WEB_MODE or selected_path:
-        return _def_events()
-
-    entry_point = sys.executable if getattr(sys, 'frozen', False) else __file__
-    folder = os.path.dirname(os.path.abspath(entry_point))
-    try:
-        with os.scandir(folder) as entries:
-            matches = [entry.path for entry in entries
-                       if entry.name.lower().endswith(extension) and entry.is_file()]
-    except OSError as exc:
-        STATE.log(f"!! Could not scan the program folder: {exc}")
-        return _def_events()
-
-    if len(matches) == 1:
-        if loader(matches[0]):
-            return _def_events(SSE.patch_signals({key: matches[0]}))
-    elif not matches:
-        STATE.log(f"No {extension} file next to the program. Browse or enter its path.")
-    else:
-        STATE.log(f"Multiple {extension} files next to the program. Browse or enter a path.")
-    return _def_events()
-
-
-@app.post("/api/xdf")
-async def api_xdf(signals: dict = Depends(read_signals)):
-    sig = _sync_channels(_sig(signals))
-    return _load_path_or_nearby(sig, 'xdfPath', '.xdf', STATE.xdf_path, load_xdf)
-
-
-@app.post("/api/bin")
-async def api_bin(signals: dict = Depends(read_signals)):
-    sig = _sync_channels(_sig(signals))
-    return _load_path_or_nearby(sig, 'binPath', '.bin', STATE.bin_path, load_bin)
-
-
-def _logs_events(sig):
-    return ds(*msg_events(
-        SSE.patch_elements(loglist_frag(), selector='#loglist', mode='inner'),
-        SSE.patch_elements(chanmap_frag(), selector='#chanmap', mode='inner'),
-        SSE.patch_elements(optsrow_frag(), selector='#optsrow', mode='inner'),
-        SSE.patch_elements(rules_frag(), selector='#rulesfrag', mode='inner'),
-        SSE.patch_elements(statusbar_frag(), selector='#statusbar', mode='inner'),
-        SSE.patch_elements(recents_frag(), selector='#recents', mode='inner'),
-        _state_signals(),
-        SSE.patch_signals({'logPath': ''})))
-
-
-@app.post("/api/logs/add")
-async def api_logs_add(signals: dict = Depends(read_signals)):
-    sig = _sync_channels(_sig(signals))
-    raw = sig.get('logPath') or ''
-    add_log_paths(raw.replace(';', '\n').split('\n'))
-    return _logs_events(sig)
-
-
-@app.post("/api/pick/{kind}")
-async def api_pick(kind: str, signals: dict = Depends(read_signals)):
-    """Open the native Windows file dialog; load whatever the user picks."""
-    import asyncio
-    sig = _sync_channels(_sig(signals))
-    if WEB_MODE:
-        STATE.log("Native dialogs are unavailable in the web version — "
-                  "use the Upload buttons or drag & drop.")
-        return ds(*msg_events())
-    if kind not in ('xdf', 'bin', 'logs'):
-        return ds(*msg_events())
-    paths = await asyncio.to_thread(request_files, 'logs' if kind == 'logs' else kind)
-    if not paths:
-        STATE.log("File dialog cancelled.")
-        return ds(*msg_events())
-    if kind == 'xdf':
-        load_xdf(paths[0])
-        return ds(*msg_events(
-            SSE.patch_elements(definfo_frag(), selector='#definfo', mode='inner'),
-            SSE.patch_elements(statusbar_frag(), selector='#statusbar', mode='inner'),
-            SSE.patch_elements(recents_frag(), selector='#recents', mode='inner'),
-            _state_signals(),
-            SSE.patch_signals({'xdfPath': paths[0]})))
-    if kind == 'bin':
-        load_bin(paths[0])
-        return ds(*msg_events(
-            SSE.patch_elements(definfo_frag(), selector='#definfo', mode='inner'),
-            SSE.patch_elements(statusbar_frag(), selector='#statusbar', mode='inner'),
-            SSE.patch_elements(recents_frag(), selector='#recents', mode='inner'),
-            _state_signals(),
-            SSE.patch_signals({'binPath': paths[0]})))
-    add_log_paths(paths)
-    return ds(*msg_events(
-        SSE.patch_elements(loglist_frag(), selector='#loglist', mode='inner'),
-        SSE.patch_elements(chanmap_frag(), selector='#chanmap', mode='inner'),
-        SSE.patch_elements(optsrow_frag(), selector='#optsrow', mode='inner'),
-        SSE.patch_elements(statusbar_frag(), selector='#statusbar', mode='inner'),
-        SSE.patch_elements(recents_frag(), selector='#recents', mode='inner'),
-        _state_signals(),
-        SSE.patch_signals({'logPath': ''})))
-
-
-@app.post("/api/refresh")
-async def api_refresh(signals: dict = Depends(read_signals)):
-    """Re-render everything the server knows (used after drag & drop uploads)."""
-    _sync_channels(_sig(signals))
-    return ds(*msg_events(
-        SSE.patch_elements(definfo_frag(), selector='#definfo', mode='inner'),
-        SSE.patch_elements(loglist_frag(), selector='#loglist', mode='inner'),
-        SSE.patch_elements(chanmap_frag(), selector='#chanmap', mode='inner'),
-        SSE.patch_elements(optsrow_frag(), selector='#optsrow', mode='inner'),
-        SSE.patch_elements(statusbar_frag(), selector='#statusbar', mode='inner'),
-        SSE.patch_elements(recents_frag(), selector='#recents', mode='inner'),
-        _state_signals()))
-
-
-@app.post("/api/upload")
-async def api_upload(request: Request):
-    """Drag & drop / upload target. Web mode keeps everything in RAM; the
-    desktop version also saves a copy into the uploads folder."""
-    form = await request.form()
-    disk = {'xdf': [], 'bin': [], 'log': []}     # desktop: paths
-    mem = {'xdf': [], 'bin': [], 'log': []}      # web: (name, bytes)
-    total = 0
-    for _key, field in form.multi_items():
-        name = os.path.basename(getattr(field, 'filename', '') or '')
-        data = await field.read()
-        total += len(data)
-        if total > MAX_UPLOAD:
-            STATE.log(f"!! Upload rejected — larger than {MAX_UPLOAD // (1024 * 1024)} MB limit.")
-            return Response(f"upload larger than {MAX_UPLOAD // (1024 * 1024)} MB limit",
-                            status_code=413)
-        if not name or not data:
+            num = float(v)
+            if not math.isfinite(num):
+                raise ValueError
+        except (TypeError, ValueError):        # emptied field: keep the last value
+            fixed[key] = STATE.params[key]
             continue
-        ext = os.path.splitext(name)[1].lower()
-        kind = {'.xdf': 'xdf', '.bin': 'bin', '.csv': 'log', '.xdl': 'log'}.get(ext)
-        if kind is None:
-            STATE.log(f"!! Dropped file ignored (unknown type): {name}")
-            continue
-        if WEB_MODE:
-            mem[kind].append((name, data))
-        else:
-            uploads_dir = os.path.join(os.path.dirname(STATE.store), 'uploads')
-            os.makedirs(uploads_dir, exist_ok=True)
-            safe = re.sub(r'[^A-Za-z0-9 ._()-]', '_', name)
-            path = os.path.join(uploads_dir, safe)
-            write_bytes_robust(path, data)
-            disk[kind].append(path)
-    for p in disk['xdf']:
-        load_xdf(p)
-    for p in disk['bin']:
-        load_bin(p)
-    if disk['log']:
-        add_log_paths(disk['log'])
-    for name, data in mem['xdf']:
-        load_xdf(name=name, data=data)
-    for name, data in mem['bin']:
-        load_bin(name=name, data=data)
-    if mem['log']:
-        add_log_files(mem['log'])
-    n = sum(len(v) for v in list(disk.values()) + list(mem.values()))
-    if n:
-        STATE.log(f"Received {n} dropped file(s).")
-    return ds(*msg_events(
-        SSE.patch_elements(definfo_frag(), selector='#definfo', mode='inner'),
-        SSE.patch_elements(loglist_frag(), selector='#loglist', mode='inner'),
-        SSE.patch_elements(chanmap_frag(), selector='#chanmap', mode='inner'),
-        SSE.patch_elements(optsrow_frag(), selector='#optsrow', mode='inner'),
-        SSE.patch_elements(statusbar_frag(), selector='#statusbar', mode='inner'),
-        SSE.patch_elements(recents_frag(), selector='#recents', mode='inner'),
-        _state_signals()))
-
-
-@app.post("/api/logs/remove/{i}")
-async def api_logs_remove(i: int, signals: dict = Depends(read_signals)):
-    sig = _sync_channels(_sig(signals))
-    if 0 <= i < len(STATE.logs):
-        STATE.logs.pop(i)
-        if STATE.logs:
-            STATE.channels = guess_channels(STATE.logs[0].header, STATE.logs[0].units)
-        else:
-            STATE.channels = {}
-        STATE.analysis_valid = False
-        STATE.apply_valid = False
-        STATE.log("Log removed.")
-    return ds(*msg_events(
-        SSE.patch_elements(loglist_frag(), selector='#loglist', mode='inner'),
-        SSE.patch_elements(chanmap_frag(), selector='#chanmap', mode='inner'),
-        _state_signals()))
-
-
-def _header_hash():
-    """Short fingerprint of the current log's column layout."""
-    if not STATE.logs:
-        return ''
-    import hashlib
-    return hashlib.md5('\x00'.join(h.strip() for h in STATE.logs[0].header)
-                       .encode('utf-8', 'replace')).hexdigest()[:8]
+        lo, hi = PARAM_LIMITS[key]
+        old = STATE.params[key]
+        STATE.params[key] = min(max(num, lo), hi)
+        if key == 'afrDelay' and num != old:
+            STATE.delay_auto, STATE.delay_info = False, ''
+        if STATE.params[key] != num:
+            fixed[key] = STATE.params[key]
+    return sig, ({'params': fixed} if fixed else {})
 
 
 def _sync_channels(sig):
@@ -1550,13 +1713,11 @@ def _sync_channels(sig):
         else (old page, different log) is ignored entirely;
       * empty / non-numeric values are ignored instead of resetting to None;
       * column indices outside the current header are ignored."""
-    if sig.get('channelsLog') != _header_hash():
-        return sig
+    if not STATE.logs or sig.get('channelsLog') != _header_hash():
+        return
     ch = sig.get('channels') or {}
-    header_len = len(STATE.logs[0].header) if STATE.logs else 0
+    header_len = len(STATE.logs[0].header)
     for k in CHANNEL_KEYS:
-        if k not in ch:
-            continue
         v = ch.get(k)
         if v is None or v == '':
             continue
@@ -1567,273 +1728,422 @@ def _sync_channels(sig):
         if iv != -1 and (iv < 0 or iv >= header_len):
             continue
         STATE.channels[k] = iv if iv >= 0 else None
-    return sig
 
 
+async def _settings_changed(*groups, **signals):
+    """A setting changed: results on screen follow immediately."""
+    if STATE.live:
+        await asyncio.to_thread(run_analysis)
+    return updates('main', *groups, **signals)
+
+
+# -----------------------------------------------------------------------------
+# files
+# -----------------------------------------------------------------------------
+@app.get("/api/recents")
+def get_recents():
+    return DatastarResponse([_patch(recents_frag(), '#recents')])
+
+
+@app.post("/api/recent/{kind}/{i}")
+async def recent_load(kind: str, i: int, signals: dict = Depends(read_signals)):
+    _, fixed = _sync(signals)
+    lst = STATE.recent.get(kind, [])
+    if not 0 <= i < len(lst):
+        return updates()
+    name = lst[i]
+    if WEB_MODE:
+        ent = STATE.session_file(kind, name)
+        if ent is None:
+            STATE.log(f"!! {name} is no longer in this session's memory — upload it again.")
+            return updates('files')
+        data, mtime = ent
+        if kind == 'log':
+            await asyncio.to_thread(add_log_files, [(name, data, mtime)])
+        else:
+            await asyncio.to_thread(load_xdf if kind == 'xdf' else load_bin,
+                                    name=name, data=data, mtime=mtime)
+        return everything(**fixed)
+    if not os.path.isfile(name):
+        lst.remove(name)
+        STATE.save_store()
+        STATE.log(f"!! Recent file no longer exists: {name}")
+        return updates('files')
+    await asyncio.to_thread(_load_paths, kind, [name])
+    return everything(**fixed)
+
+
+def _load_paths(kind, paths):
+    if kind == 'xdf':
+        load_xdf(paths[0])
+    elif kind == 'bin':
+        load_bin(paths[0])
+    else:
+        add_log_paths(paths)
+
+
+async def _load_path_or_nearby(signals, key, extension, selected_path, loader):
+    sig, _ = _sync(signals)
+    if WEB_MODE:                      # never open server-side paths for a visitor
+        return updates()
+    path = (sig.get(key) or '').strip().strip('"').strip()
+    if path:
+        await asyncio.to_thread(loader, path)
+        return everything()
+    if selected_path:
+        return updates()
+
+    entry_point = sys.executable if getattr(sys, 'frozen', False) else __file__
+    folder = os.path.dirname(os.path.abspath(entry_point))
+    try:
+        with os.scandir(folder) as entries:
+            matches = [entry.path for entry in entries
+                       if entry.name.lower().endswith(extension) and entry.is_file()]
+    except OSError as exc:
+        STATE.log(f"!! Could not scan the program folder: {exc}")
+        return updates()
+
+    if len(matches) == 1:
+        if await asyncio.to_thread(loader, matches[0]):
+            return everything(**{key: matches[0]})
+    elif not matches:
+        STATE.log(f"!! No {extension} file next to the program. Browse or enter its path.")
+    else:
+        STATE.log(f"!! Multiple {extension} files next to the program. Browse or enter a path.")
+    return everything()
+
+
+@app.post("/api/xdf")
+async def api_xdf(signals: dict = Depends(read_signals)):
+    return await _load_path_or_nearby(signals, 'xdfPath', '.xdf', STATE.xdf_path, load_xdf)
+
+
+@app.post("/api/bin")
+async def api_bin(signals: dict = Depends(read_signals)):
+    return await _load_path_or_nearby(signals, 'binPath', '.bin', STATE.bin_path, load_bin)
+
+
+@app.post("/api/logs/add")
+async def api_logs_add(signals: dict = Depends(read_signals)):
+    sig, _ = _sync(signals)
+    if WEB_MODE:
+        return updates()
+    raw = sig.get('logPath') or ''
+    await asyncio.to_thread(add_log_paths, raw.replace(';', '\n').split('\n'))
+    return everything(logPath='')
+
+
+@app.post("/api/pick/{kind}")
+async def api_pick(kind: str, signals: dict = Depends(read_signals)):
+    """Open the native Windows file dialog; load whatever the user picks."""
+    if WEB_MODE:
+        STATE.log("Native dialogs are unavailable in the web version — "
+                  "use the upload buttons or drag & drop.")
+        return updates()
+    if kind not in ('xdf', 'bin', 'logs'):
+        return updates()
+    paths = await asyncio.to_thread(request_files, kind)
+    if not paths:
+        return updates()
+    async with STATE.alock:
+        _sync_channels(signals or {})
+        await asyncio.to_thread(_load_paths, 'log' if kind == 'logs' else kind, paths)
+        return everything()
+
+
+@app.post("/api/refresh")
+async def api_refresh(signals: dict = Depends(read_signals)):
+    """Re-render everything the server knows (used after uploads). Nothing is
+    taken from the page: its channel selects still show the previous state."""
+    return everything()
+
+
+@app.post("/api/upload")
+async def api_upload(request: Request):
+    """Drag & drop / upload target. Web mode keeps everything in RAM; the
+    desktop version also saves a copy into the uploads folder."""
+    too_big = JSONResponse({'error': f"larger than the {MAX_UPLOAD // MB} MB upload limit"},
+                           status_code=413)
+    try:
+        if int(request.headers.get('content-length') or 0) > MAX_UPLOAD + MB:
+            return too_big
+    except ValueError:
+        return Response(status_code=400)
+    form = await request.form()
+    try:                              # {file name: last modified, ms since epoch}
+        mtimes = json.loads(str(form.get('mtimes') or '{}'))
+        mtimes = {str(k): float(v) / 1000.0 for k, v in mtimes.items() if v}
+    except (ValueError, TypeError, AttributeError):
+        mtimes = {}
+    files = {'xdf': [], 'bin': [], 'log': []}
+    total = 0
+    for _key, field in form.multi_items():
+        if not hasattr(field, 'read'):
+            continue
+        name = re.split(r'[\\/]', field.filename or '')[-1]
+        data = await field.read()
+        total += len(data)
+        if total > MAX_UPLOAD:
+            return too_big
+        if not name or not data:
+            STATE.log(f"!! {name or 'Unnamed file'} is empty — ignored.")
+            continue
+        kind = {'.xdf': 'xdf', '.bin': 'bin', '.csv': 'log', '.xdl': 'log'}.get(
+            os.path.splitext(name)[1].lower())
+        if kind is None:
+            STATE.log(f"!! {name} ignored — expected .xdf, .bin, .csv or .xdl.")
+            continue
+        files[kind].append((name, data, mtimes.get(name)))
+    async with STATE.alock:
+        await asyncio.to_thread(_load_uploads, files)
+    if WEB_MODE:
+        with _SESSIONS_LOCK:          # this session may have grown a lot
+            _evict_sessions(request.cookies.get('ve_sid'))
+    return JSONResponse({'files': sum(map(len, files.values()))})
+
+
+def _load_uploads(files):
+    if WEB_MODE:
+        for name, data, mtime in files['xdf']:
+            load_xdf(name=name, data=data, mtime=mtime)
+        for name, data, mtime in files['bin']:
+            load_bin(name=name, data=data, mtime=mtime)
+        if files['log']:
+            add_log_files(files['log'])
+        return
+    folder = os.path.join(os.path.dirname(STATE.store), 'uploads')
+    os.makedirs(folder, exist_ok=True)
+    for kind in ('xdf', 'bin', 'log'):
+        paths = []
+        for name, data, mtime in files[kind]:
+            path = os.path.join(folder, re.sub(r'[^\w .()-]', '_', name))
+            try:
+                write_bytes_robust(path, data)
+                if mtime:                      # keep the age for the old-log check
+                    os.utime(path, (mtime, mtime))
+            except OSError as e:
+                STATE.log(f"!! Could not store {name}: {e}")
+                continue
+            paths.append(path)
+        if kind == 'log':
+            add_log_paths(paths)
+        else:
+            for p in paths:
+                _load_paths(kind, [p])
+
+
+@app.post("/api/logs/remove/{i}")
+async def api_logs_remove(i: int, signals: dict = Depends(read_signals)):
+    _sync(signals)
+    if 0 <= i < len(STATE.logs):
+        lg = STATE.logs.pop(i)
+        STATE.log(f"Log removed: {os.path.basename(lg.path)}")
+        _logs_removed()
+    return everything()
+
+
+@app.post("/api/logs/clear")
+async def api_logs_clear(signals: dict = Depends(read_signals)):
+    _sync(signals)
+    STATE.logs.clear()
+    STATE.log("All logs removed.")
+    _logs_removed()
+    return everything()
+
+
+def _logs_removed():
+    if not STATE.logs:
+        STATE.channels = {}
+        STATE.param_view = None
+    _inputs_changed()
+
+
+# -----------------------------------------------------------------------------
+# settings
+# -----------------------------------------------------------------------------
 @app.post("/api/channel")
 async def api_channel(signals: dict = Depends(read_signals)):
-    _sync_channels(_sig(signals))
-    STATE.analysis_valid = False
-    STATE.apply_valid = False
-    return ds(*msg_events(
-        SSE.patch_elements(statusbar_frag(), selector='#statusbar', mode='inner'),
-        _state_signals()))
+    before = dict(STATE.channels)
+    _, fixed = _sync(signals)
+    if any(before.get(k) != STATE.channels.get(k) for k in ('afr1', 'afr2')):
+        _detect_units()
+    if before.get('map') != STATE.channels.get('map') and STATE.logs:
+        STATE.map_scale = guess_map_scale(STATE.logs[0].header, STATE.channels.get('map'),
+                                          STATE.logs[0].units)
+    return await _settings_changed('logs', 'source', **fixed)
 
 
 @app.post("/api/corrmode/{m}")
 async def api_corrmode(m: str, signals: dict = Depends(read_signals)):
-    _sync_channels(_sig(signals))
-    if m in ('afr', 'afr+trim', 'trim'):
+    _, fixed = _sync(signals)
+    if m in CORR_MODES:
         STATE.corr_mode = m
-        STATE.analysis_valid = False
-        STATE.apply_valid = False
-    return ds(*msg_events(
-        SSE.patch_elements(corrmode_frag(), selector='#corrmode', mode='inner'),
-        SSE.patch_elements(chanmap_frag(), selector='#chanmap', mode='inner'),
-        _state_signals()))
+        if m == 'trim' and STATE.param_view in ('afr', 'target', 'lambda'):
+            STATE.param_view = None
+    return await _settings_changed('source', 'logs', **fixed)
 
 
 @app.post("/api/afrsrc/{s}")
 async def api_afrsrc(s: str, signals: dict = Depends(read_signals)):
-    _sync_channels(_sig(signals))
+    _, fixed = _sync(signals)
     if s in ('avg', 'b1', 'b2'):
         STATE.afr_src = s
-        if STATE.analysis_valid:
-            _run_and_bookmark(_sig(signals))
-    return _main_events()
+    return await _settings_changed('source', **fixed)
 
 
 @app.post("/api/mapunit/{u}")
 async def api_mapunit(u: str, signals: dict = Depends(read_signals)):
-    _sync_channels(_sig(signals))
+    _, fixed = _sync(signals)
     if u in ('bar', 'kpa'):
         STATE.map_scale = 100.0 if u == 'bar' else 1.0
-        STATE.analysis_valid = False
-        STATE.apply_valid = False
-    return ds(*msg_events(
-        SSE.patch_elements(optsrow_frag(), selector='#optsrow', mode='inner'),
-        _state_signals()))
+    return await _settings_changed('logs', **fixed)
+
+
+@app.post("/api/units/{u}")
+async def api_units(u: str, signals: dict = Depends(read_signals)):
+    _, fixed = _sync(signals)
+    if u in ('afr', 'lambda'):
+        STATE.units = u
+    return await _settings_changed('source', **fixed)
+
+
+@app.post("/api/params")
+async def api_params(signals: dict = Depends(read_signals)):
+    _, fixed = _sync(signals)
+    return await _settings_changed(**fixed)
+
+
+@app.post("/api/delay/estimate")
+async def api_delay_estimate(signals: dict = Depends(read_signals)):
+    _sync(signals)
+    ms, STATE.delay_info = await asyncio.to_thread(estimate_delay)
+    STATE.log(STATE.delay_info)
+    if ms is None:
+        return updates('source')
+    STATE.params['afrDelay'] = ms
+    STATE.delay_auto = True
+    return await _settings_changed('source', params={'afrDelay': ms})
+
+
+MAX_RULES = 12
 
 
 @app.post("/api/rule/add")
 async def api_rule_add(signals: dict = Depends(read_signals)):
-    _sync_channels(_sig(signals))
-    if STATE.logs and len(STATE.rules) < 12:
+    _, fixed = _sync(signals)
+    if STATE.logs and len(STATE.rules) < MAX_RULES:
         header = STATE.logs[0].header
-        default_col = next((r['col'] for r in STATE.rules
-                            if 0 <= r['col'] < len(header)), 0)
-        STATE.rules.append({'col': default_col, 'op': '<', 'value': 1.0})
-        STATE.analysis_valid = False
-        STATE.apply_valid = False
+        # a harmless starting point: engine speed > 0
+        col = STATE.channels.get('rpm')
+        _new_rule(col if col is not None and col < len(header) else 0, '>', 0.0)
         STATE.save_store()
-    return ds(*msg_events(
-        SSE.patch_elements(rules_frag(), selector='#rulesfrag', mode='inner'),
-        _state_signals()))
+    return await _settings_changed('rules', **fixed)
 
 
 @app.post("/api/rule/preset/{col}/{op}/{value}")
 async def api_rule_preset(col: int, op: str, value: float,
                           signals: dict = Depends(read_signals)):
-    """Quick-add a rule from a preset chip (e.g. accelerator pedal < 1)."""
-    _sync_channels(_sig(signals))
-    if op in ('<', '<=', '>', '>=', '==', '!=') and len(STATE.rules) < 12:
-        STATE.rules.append({'col': int(col), 'op': op, 'value': float(value)})
-        STATE.analysis_valid = False
-        STATE.apply_valid = False
+    """Quick-add a rule from a preset chip (e.g. accelerator pedal > 1)."""
+    _, fixed = _sync(signals)
+    if (STATE.logs and 0 <= col < len(STATE.logs[0].header) and math.isfinite(value)
+            and op in dict(RULE_OPS) and len(STATE.rules) < MAX_RULES):
+        _new_rule(col, op, value)
         STATE.save_store()
-    return ds(*msg_events(
-        SSE.patch_elements(rules_frag(), selector='#rulesfrag', mode='inner'),
-        _state_signals()))
+    return await _settings_changed('rules', **fixed)
 
 
 @app.post("/api/rule/update/{i}")
 async def api_rule_update(i: int, signals: dict = Depends(read_signals)):
-    sig = _sig(signals)
-    rules_sig = sig.get('rules') or {}
-    entry = rules_sig.get(str(i)) or rules_sig.get(i)
+    sig, fixed = _sync(signals)
+    entry = (sig.get('rules') or {})
+    entry = entry.get(str(i)) if isinstance(entry, dict) else None
     if 0 <= i < len(STATE.rules) and isinstance(entry, dict):
+        rule = STATE.rules[i]
         try:
-            STATE.rules[i]['col'] = int(entry.get('col', STATE.rules[i]['col']))
+            col = int(entry.get('col', rule['col']))
+            if STATE.logs and 0 <= col < len(STATE.logs[0].header):
+                rule['col'], rule['name'] = col, STATE.logs[0].header[col].strip()
         except (TypeError, ValueError):
             pass
-        op = str(entry.get('op', STATE.rules[i]['op']))
-        if op in ('<', '<=', '>', '>=', '==', '!='):
-            STATE.rules[i]['op'] = op
+        if entry.get('op') in dict(RULE_OPS):
+            rule['op'] = entry['op']
         try:
-            STATE.rules[i]['value'] = float(entry.get('val', STATE.rules[i]['value']))
+            val = float(entry.get('val', rule['value']))
+            rule['value'] = val if math.isfinite(val) else rule['value']
         except (TypeError, ValueError):
             pass
-        STATE.analysis_valid = False
-        STATE.apply_valid = False
         STATE.save_store()
-    return ds(*msg_events(
-        SSE.patch_elements(rules_frag(), selector='#rulesfrag', mode='inner'),
-        _state_signals()))
+    return await _settings_changed('rules', **fixed)
 
 
 @app.post("/api/rule/remove/{i}")
 async def api_rule_remove(i: int, signals: dict = Depends(read_signals)):
-    _sync_channels(_sig(signals))
+    _, fixed = _sync(signals)
     if 0 <= i < len(STATE.rules):
         STATE.rules.pop(i)
-        STATE.analysis_valid = False
-        STATE.apply_valid = False
         STATE.save_store()
-    return ds(*msg_events(
-        SSE.patch_elements(rules_frag(), selector='#rulesfrag', mode='inner'),
-        _state_signals()))
+    return await _settings_changed('rules', **fixed)
 
 
-@app.post("/api/params")
-async def api_params(signals: dict = Depends(read_signals)):
-    sig = _sync_channels(_sig(signals))
-    if STATE.analysis_valid:
-        _run_and_bookmark(sig)
-    return _main_events()
-
-
-def _run_and_bookmark(sig):
-    ok = run_analysis(sig)
-    if ok:
-        p = params_from_signals(sig)
-        STATE._last_smoothing = p['smoothing']
-        STATE._last_min_samples = p['min_samples']
-        STATE._last_max_change = p['max_change']
-    return ok
-
-
-def _main_events(sig=None):
-    return ds(*msg_events(
-        SSE.patch_elements(main_frag(), selector='#main', mode='inner'),
-        SSE.patch_elements(statusbar_frag(), selector='#statusbar', mode='inner'),
-        _state_signals()))
-
-
+# -----------------------------------------------------------------------------
+# analysis and views
+# -----------------------------------------------------------------------------
 @app.post("/api/analyze")
 async def api_analyze(signals: dict = Depends(read_signals)):
-    sig = _sync_channels(_sig(signals))
-    if STATE.ve_tables and STATE.bin_data is not None and STATE.logs:
-        ok = _run_and_bookmark(sig)
-        STATE.last_error = ('' if ok else
-                            'Analyze failed — check the message log (bottom) for the reason. '
-                            'Most common causes: incomplete channel mapping in section 2, '
-                            'or the wrong MAP unit (Bar vs kPa).')
-    return _main_events()
+    _, fixed = _sync(signals)
+    await asyncio.to_thread(run_analysis)
+    return updates('main', **fixed)
 
 
 @app.post("/api/view/{t}")
 async def api_view(t: int, signals: dict = Depends(read_signals)):
-    _sync_channels(_sig(signals))
-    STATE.show_table = max(0, t)
-    return _main_events()
+    _, fixed = _sync(signals)
+    STATE.show_table = min(max(t, OVERVIEW), len(STATE.tuner.tables))
+    return updates('main', **fixed)
 
 
 @app.post("/api/viewmode/{i}")
 async def api_viewmode(i: int, signals: dict = Depends(read_signals)):
-    _sync_channels(_sig(signals))
-    try:
+    _, fixed = _sync(signals)
+    if 0 <= i < len(VIEW_MODES):
         STATE.view_mode = VIEW_MODES[i]
         STATE.param_view = None
-    except (TypeError, ValueError, IndexError):
-        STATE.view_mode = 'tuned'
-    return _main_events()
-
-
-@app.post("/api/units/{u}")
-async def api_units(u: str, signals: dict = Depends(read_signals)):
-    sig = _sync_channels(_sig(signals))
-    p = params_from_signals(sig)
-    if u in ('afr', 'lambda'):
-        STATE.units = u
-        STATE.stoich = max(11.0, min(20.0, p['stoich']))
-        STATE.analysis_valid = False
-        STATE.apply_valid = False
-    return ds(*msg_events(
-        SSE.patch_elements(corrmode_frag(), selector='#corrmode', mode='inner'),
-        SSE.patch_elements(optsrow_frag(), selector='#optsrow', mode='inner'),
-        SSE.patch_signals({'units': STATE.units, 'stoich': STATE.stoich}),
-        _state_signals()))
-
-
-@app.post("/api/stoich")
-async def api_stoich(signals: dict = Depends(read_signals)):
-    sig = _sync_channels(_sig(signals))
-    p = params_from_signals(sig)
-    STATE.stoich = max(11.0, min(20.0, p['stoich']))
-    if STATE.units == 'lambda' and STATE.analysis_valid:
-        _run_and_bookmark(sig)
-    return ds(*msg_events())
+    return updates('main', **fixed)
 
 
 @app.post("/api/paramview")
 async def api_paramview(signals: dict = Depends(read_signals)):
-    sig = _sync_channels(_sig(signals))
-    key = (sig.get('paramSel') or '').strip()
-    if key in ('', 'afr', 'target', 'lambda'):
-        STATE.param_view = key or None
-    elif key.startswith('col:'):
-        try:
-            idx = int(key.split(':')[1])
-            STATE.param_view = ('col', idx) if 0 <= idx < len(STATE.logs[0].header) else None
-        except (TypeError, ValueError):
-            STATE.param_view = None
-    return _main_events()
-
-
-def _column_values(idx):
-    """Concatenated raw values of CSV column idx across all logs."""
-    parts = []
-    for lg in STATE.logs:
-        col = lg.data.get(idx)
-        if col is not None:
-            parts.append(col)
-    if not parts:
-        return None
-    return np.concatenate(parts)
-
-
-def _param_arrays():
-    """Per-cell (mean, weight, label) for the selected parameter view, or None."""
-    tun = STATE.tuner
-    if not STATE.analysis_valid or getattr(tun, 'stored', None) is None:
-        return None
-    key = STATE.param_view
-    mask = tun.stored['mask']
-    if key == 'afr':
-        vals = tun.stored['afr']
-        label = 'measured AFR' + ('' if STATE.units == 'afr' else ' (from lambda)')
-    elif key == 'target':
-        vals = tun.stored['target']
-        label = 'AFR target'
-    elif key == 'lambda':
-        base = tun.stored['afr']
-        vals = base / STATE.stoich if base is not None else None
-        label = f"lambda (λ = {STATE.stoich:.2f} AFR)"
-    elif isinstance(key, tuple) and key[0] == 'col':
-        raw = _column_values(key[1])
-        if raw is None:
-            return None
-        vals = raw[mask]
-        label = STATE.logs[0].header[key[1]].strip() or f"column {key[1]}"
-    else:
-        return None
-    if vals is None:
-        return None
-    mean, weight = tun.param_means(vals)
-    return mean, weight, label
+    sig, fixed = _sync(signals)
+    key = str(sig.get('paramSel') or '').strip()
+    STATE.param_view = None
+    if key in ('afr', 'target', 'lambda'):
+        STATE.param_view = key
+    elif key.startswith('col:') and key[4:].isdigit() and STATE.logs:
+        if int(key[4:]) < len(STATE.logs[0].header):
+            STATE.param_view = ('col', int(key[4:]))
+    return updates('main', **fixed)
 
 
 @app.post("/api/revert")
 async def api_revert(signals: dict = Depends(read_signals)):
-    _sync_channels(_sig(signals))
+    _, fixed = _sync(signals)
     if STATE.analysis_valid:
-        for t in range(len(STATE.tuner.tables)):
-            STATE.tuner.new_raw[t] = STATE.tuner.orig_raw[t].copy()
-            STATE.tuner.new[t] = STATE.tuner.orig[t].copy()
-        STATE.log("All tables reverted to original values.")
-    return _main_events()
+        STATE.tuner.revert()
+        STATE.log("All tables are back to their original values. Analyze again to re-apply the corrections.")
+    return updates('main', **fixed)
 
 
+@app.post("/api/ack-reuse")
+async def api_ack_reuse(signals: dict = Depends(read_signals)):
+    _, fixed = _sync(signals)
+    STATE.reuse_ack = True
+    STATE.log("Saving unlocked although a log was already used for this binary.")
+    return updates('main', **fixed)
+
+
+# -----------------------------------------------------------------------------
+# output
+# -----------------------------------------------------------------------------
 def _bin_name():
     return os.path.splitext(os.path.basename(STATE.bin_path or "tuned.bin"))[0] + "_VEtuned.bin"
 
@@ -1845,7 +2155,7 @@ def _report_name():
 def _report_csv():
     """Full CSV change report (all cells of all VE tables) as text."""
     tun = STATE.tuner
-    facs = tun.factors(STATE._last_smoothing)
+    facs = tun.factors(STATE.params['smoothing'])
     buf = io.StringIO(newline='')
     wr = csv.writer(buf)
     wr.writerow(["table", "map_kpa", "rpm", "original", "new", "delta_pct",
@@ -1861,75 +2171,78 @@ def _report_csv():
                     f"{(new / old - 1) * 100:+.2f}" if old else "0",
                     tun.orig_raw[t][rr, cc], tun.new_raw[t][rr, cc],
                     f"{tun.W[t][rr, cc]:.2f}", f"{facs[t][rr, cc]:.4f}",
-                    int(tun.W[t][rr, cc] >= STATE._last_min_samples)])
+                    int(tun.W[t][rr, cc] >= STATE.params['minSamples'])])
     return buf.getvalue()
+
+
+async def _save_native(blob, name):
+    """Native Save As dialog (desktop). Returns the chosen path or None."""
+    tmp = os.path.join(os.path.dirname(STATE.store), name)
+    try:
+        await asyncio.to_thread(write_bytes_robust, tmp, blob)
+        return await asyncio.to_thread(_save_via_subprocess, tmp, name)
+    except OSError as e:
+        STATE.log(f"!! Could not save {name}: {e}")
+        return None
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
 
 
 @app.post("/api/save/bin")
 async def save_bin(signals: dict = Depends(read_signals)):
     """Native Save As dialog for the tuned binary (desktop app only)."""
-    if WEB_MODE:
-        STATE.log("Native save is unavailable in the web version — "
-                  "use the Download button instead.")
-        return ds(*msg_events())
-    if not STATE.apply_valid:
-        return Response(status_code=404)
+    if WEB_MODE or not can_save():
+        return updates()
     blob = STATE.tuner.write_binary(STATE.bin_data)
-    name = _bin_name()
-    tmp = os.path.join(os.path.dirname(STATE.store), name)
-    write_bytes_robust(tmp, blob)
-    target = await asyncio.to_thread(_save_via_subprocess, tmp, name)
+    target = await _save_native(blob, _bin_name())
     if target:
+        remember_tune(blob)
         STATE.log(f"Tuned binary saved: {target}")
-        return ds(*msg_events())
-    STATE.log("Save cancelled.")
-    return ds(*msg_events())
+    return updates()
 
 
 @app.post("/api/save/report")
 async def save_report(signals: dict = Depends(read_signals)):
     """Native Save As dialog for the CSV change report (desktop app only)."""
-    if WEB_MODE:
-        STATE.log("Native save is unavailable in the web version — "
-                  "use the Download button instead.")
-        return ds(*msg_events())
-    if not STATE.apply_valid:
-        return Response(status_code=404)
-    name = _report_name()
-    tmp = os.path.join(os.path.dirname(STATE.store), name)
-    write_bytes_robust(tmp, _report_csv().encode("utf-8-sig"))
-    target = await asyncio.to_thread(_save_via_subprocess, tmp, name)
+    if WEB_MODE or not STATE.analysis_valid:
+        return updates()
+    target = await _save_native(_report_csv().encode("utf-8-sig"), _report_name())
     if target:
         STATE.log(f"Report saved: {target}")
-        return ds(*msg_events())
-    STATE.log("Save cancelled.")
-    return ds(*msg_events())
+    return updates()
+
+
+def _download(content, name, media_type):
+    return Response(content=content, media_type=media_type,
+                    headers={'Content-Disposition': f"attachment; filename*=UTF-8''{quote(name)}"})
 
 
 @app.get("/api/download/bin")
 def download_bin():
     """Browser download of the tuned binary (web mode)."""
-    if not STATE.apply_valid:
+    if not STATE.analysis_valid:
         return Response(status_code=404)
+    if reuse_blocked():
+        return Response("a loaded log was already used to tune this binary", status_code=409)
     blob = STATE.tuner.write_binary(STATE.bin_data)
-    name = _bin_name()
-    STATE.log(f"Tuned binary prepared for download: {name}")
-    return Response(content=blob, media_type='application/octet-stream',
-                    headers={'Content-Disposition': f"attachment; filename*=UTF-8''{quote(name)}"})
+    remember_tune(blob)
+    STATE.log(f"Tuned binary downloaded: {_bin_name()}")
+    return _download(blob, _bin_name(), 'application/octet-stream')
 
 
 @app.get("/api/download/report")
 def download_report():
     """Browser download of the CSV change report (web mode)."""
-    if not STATE.apply_valid:
+    if not STATE.analysis_valid:
         return Response(status_code=404)
-    name = _report_name()
-    STATE.log(f"CSV report prepared for download: {name}")
-    return Response(content=_report_csv().encode('utf-8-sig'),
-                    media_type='text/csv; charset=utf-8',
-                    headers={'Content-Disposition': f"attachment; filename*=UTF-8''{quote(name)}"})
+    STATE.log(f"Report downloaded: {_report_name()}")
+    return _download(_report_csv().encode('utf-8-sig'), _report_name(), 'text/csv; charset=utf-8')
 
 
+# -----------------------------------------------------------------------------
 # entry point
 # -----------------------------------------------------------------------------
 def _free_port():
@@ -1964,9 +2277,10 @@ def _run_pick_child(argv):
         root.update_idletasks()
         try:
             target = filedialog.asksaveasfilename(
-                parent=root, title="Save tuned binary", initialdir=d or None,
-                initialfile=name, defaultextension=".bin",
-                filetypes=[("Binary", "*.bin"), ("All files", "*.*")])
+                parent=root, title=f"Save {name}", initialdir=d or None,
+                initialfile=name, defaultextension=os.path.splitext(name)[1],
+                filetypes=[("CSV report", "*.csv") if name.lower().endswith(".csv")
+                           else ("Binary", "*.bin"), ("All files", "*.*")])
             if target:
                 import shutil
                 shutil.copyfile(src, target)
@@ -1993,15 +2307,14 @@ def _save_via_subprocess(src_path, default_name):
     Returns the chosen path or None on cancel."""
     import subprocess
     import tempfile
-    import shutil
     outfile = os.path.join(tempfile.gettempdir(), f"ve_save_{os.getpid()}_{int(time.time() * 1000)}.json")
     if getattr(sys, "frozen", False):
         cmd = [sys.executable, "--save", src_path, "--out", outfile,
-               "--name", default_name, "--dir", STATE.dirs.get("log", "")]
+               "--name", default_name, "--dir", STATE.dirs.get("bin", "")]
     else:
         cmd = [sys.executable, os.path.abspath(__file__), "--save", src_path,
                "--out", outfile, "--name", default_name,
-               "--dir", STATE.dirs.get("log", "")]
+               "--dir", STATE.dirs.get("bin", "")]
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     try:
         subprocess.run(cmd, timeout=1800, creationflags=flags,
@@ -2037,7 +2350,7 @@ def main():
     import urllib.request
     for _ in range(100):
         try:
-            urllib.request.urlopen(url + "/api/recents", timeout=0.5)
+            urllib.request.urlopen(url + "/healthz", timeout=0.5)
             break
         except Exception:
             time.sleep(0.1)

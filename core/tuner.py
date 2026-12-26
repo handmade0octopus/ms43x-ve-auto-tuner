@@ -6,14 +6,19 @@ correction factors and new VE values.
 
 Correction modes:
   'afr'      corr = AFR / AFR target                      (wideband only)
-  'afr+trim' corr = 1 + trim%/100 where trim != 0, else AFR/target
-             (trims have priority: a non-zero trim means the ECU is already
-             compensating, so the trim carries the signal; the wideband
-             fills in where the trims sit at 0 / open loop)
+  'afr+trim' corr = (AFR / AFR target) * (1 + trim%/100)
+             (the wideband reads the mixture AFTER the trims were applied, so
+             the trim is the part of the VE error the ECU already hides and
+             AFR/target is the part that is still left; a neutral trim
+             contributes a factor of 1)
   'trim'     corr = 1 + trim%/100                          (lambda disabled,
              classic trim-based tuning; no AFR/target needed)
 """
+import hashlib
+
 import numpy as np
+
+from .samples import slew
 
 
 class Tuner:
@@ -31,33 +36,44 @@ class Tuner:
         self.new_raw = []
         self.stats = {}
         self.table_stats = []
+        self.stored = None        # binning of the last analysis (parameter views)
+        self.nt = 0
 
     # ---- binary ----
     def read_tables(self, bindata, tables, xaxis, yaxis):
-        self.tables = tables
-        nt = len(tables)
+        for ax, what in ((xaxis, 'RPM'), (yaxis, 'MAP')):
+            if ax.addr is None or ax.n < 2:
+                raise ValueError(f'the definition has no {what} axis stored in the binary')
+            if ax.addr < 0 or ax.addr + 2 * ax.n > len(bindata):
+                raise ValueError(f'the {what} axis lies outside the binary')
         endians = []
         for cand in (False, True):
             dt = np.dtype(('>' if cand else '<') + 'u2')
             vals = np.frombuffer(bindata[xaxis.addr:xaxis.addr + 2 * xaxis.n],
                                  dtype=dt).astype(np.float64)
-            if (len(vals) == xaxis.n and np.all(np.diff(vals) >= 0)
-                    and vals.min() >= 0 and vals.max() <= 10000.5):
+            if np.all(np.diff(vals) > 0) and vals.max() <= 10000.5:
                 endians.append(cand)
-        self.big = endians[0] if endians else False
+        if not endians:
+            raise ValueError('no valid RPM axis at the address given by the definition - '
+                             'XDF and binary do not belong together')
+        self.big = endians[0]
+        self.tables = tables
 
         dt = np.dtype(('>' if self.big else '<') + 'u2')
         self.rpm_ax = np.frombuffer(bindata[xaxis.addr:xaxis.addr + 2 * xaxis.n],
                                     dtype=dt).astype(np.float64) * xaxis.scale
         self.map_ax = np.frombuffer(bindata[yaxis.addr:yaxis.addr + 2 * yaxis.n],
                                     dtype=dt).astype(np.float64) * yaxis.scale
+        if not np.all(np.diff(self.map_ax) > 0):
+            raise ValueError('the MAP axis is not ascending - '
+                             'XDF and binary do not belong together')
         self.orig_raw = []
         self.orig = []
         for td in tables:
             raw = np.frombuffer(bindata[td.addr:td.addr + td.nbytes], dtype=dt).astype(np.int64)
             self.orig_raw.append(raw.reshape(td.rows, td.cols).copy())
             self.orig.append(raw.reshape(td.rows, td.cols).astype(np.float64) * td.scale)
-        self.nt = nt
+        self.nt = len(tables)
 
     def raw_bounds(self, td):
         lo = 0 if td.vmin is None else int(np.ceil(td.vmin / td.scale))
@@ -65,19 +81,10 @@ class Tuner:
         return max(0, lo), min(65535, hi)
 
     # ---- analysis: build the 3D histogram ----
-    def analyze(self, samples, params):
-        """samples: dict of np arrays (rpm, mapkpa, avt, afr, target, trim).
-        params: filter + mode options.  Fills W/C/E and stats."""
-        nt = self.nt
-        r = self.rpm_ax
-        m = self.map_ax
-        self.W = np.zeros((nt, len(m), len(r)))
-        self.C = np.zeros_like(self.W)
-        self.E = np.zeros_like(self.W)
-
+    def filter_samples(self, samples, params):
+        """Boolean mask of the usable samples + {reason: rejected count}."""
         rpm = samples['rpm']; mp = samples['mapkpa']; avt = samples['avt']
         afr = samples.get('afr'); tgt = samples.get('target')
-        trim = samples.get('trim')
         mode = params.get('corr_mode', 'afr')
         use_afr = mode in ('afr', 'afr+trim')
 
@@ -92,7 +99,10 @@ class Tuner:
         if use_afr:
             m2 = mask & (afr >= params['afr_min']) & (afr <= params['afr_max'])
             reasons['AFR implausible'] = int((mask & ~m2).sum()); mask = m2
-            m2 = mask & (tgt >= 9.0) & (tgt <= 18.0)
+            # 0.61 ... 1.23 lambda (9 ... 18 AFR on gasoline), scaled so that
+            # ethanol blends are judged by the same standard
+            st = params.get('stoich') or 14.7
+            m2 = mask & (tgt >= 0.61 * st) & (tgt <= 1.23 * st)
             reasons['target implausible'] = int((mask & ~m2).sum()); mask = m2
         for rule in params.get('rules', []):
             vals = rule.get('vals')
@@ -123,27 +133,49 @@ class Tuner:
             clt = samples['clt']
             m2 = mask & np.where(np.isfinite(clt), clt >= params['clt_min'], True)
             reasons['engine cold'] = int((mask & ~m2).sum()); mask = m2
-        if params.get('use_transient'):
-            ts = samples.get('time')
-            dt = np.diff(ts, prepend=ts[0]) if ts is not None else np.full(len(rpm), 0.02)
-            dt = np.where(dt > 1e-4, dt, np.nan)
-            dr = np.abs(np.diff(rpm, prepend=rpm[0])) / dt
-            dm = np.abs(np.diff(mp, prepend=mp[0])) / dt
-            ok = ~ (np.nan_to_num(dr, nan=0) > params['trans_rpm'] * 1000)
-            ok &= ~ (np.nan_to_num(dm, nan=0) > params['trans_map'])
+        if params.get('use_dfco') and samples.get('inj') is not None:
+            inj = samples['inj']
+            with np.errstate(invalid='ignore'):
+                m2 = mask & ~(np.isfinite(inj) & (inj < params['inj_min']))
+            reasons['fuel cut'] = int((mask & ~m2).sum()); mask = m2
+        ts = samples.get('time')            # seconds
+        if params.get('use_transient') and ts is not None:
+            lid = samples.get('log_id')
+            if lid is None:
+                lid = np.zeros(len(rpm), dtype=int)
+            ok = np.ones(len(rpm), dtype=bool)
+            for k in np.unique(lid):        # never compare samples of two logs
+                sel = lid == k
+                ok[sel] = ((slew(rpm[sel], ts[sel]) <= params['trans_rpm'] * 1000)
+                           & (slew(mp[sel], ts[sel]) <= params['trans_map']))
             m2 = mask & ok
             reasons['transient (rpm/map slew)'] = int((mask & ~m2).sum()); mask = m2
+        return mask, reasons
 
+    def analyze(self, samples, params):
+        """samples: dict of np arrays (rpm, mapkpa, avt, afr, target, trim).
+        'time' is in seconds, 'log_id' tells the logs apart.
+        params: filter + mode options.  Fills W/C/E and stats."""
+        nt = self.nt
+        r = self.rpm_ax
+        m = self.map_ax
+        self.stored = None
+        self.W = np.zeros((nt, len(m), len(r)))
+        self.C = np.zeros_like(self.W)
+        self.E = np.zeros_like(self.W)
+
+        rpm = samples['rpm']; mp = samples['mapkpa']; avt = samples['avt']
+        afr = samples.get('afr'); tgt = samples.get('target')
+        trim = samples.get('trim')
+        mode = params.get('corr_mode', 'afr')
+        use_afr = mode in ('afr', 'afr+trim')
+        mask, reasons = self.filter_samples(samples, params)
         self.stats = {
             'total': int(len(rpm)),
             'used': int(mask.sum()),
             'reasons': reasons,
             'corr_mode': mode,
         }
-        if use_afr and reasons.get('AFR implausible', 0) > 0.9 * int(len(rpm)):
-            self.stats['units_hint'] = ('Nearly all samples failed the AFR plausibility window. '
-                                        'If your wideband logs LAMBDA, switch "wideband reads" to '
-                                        'Lambda; if it logs AFR, check the mapped channels.')
         if not mask.any():
             return
 
@@ -167,12 +199,8 @@ class Tuner:
             corr = afr[mask] / tgt[mask]
             err = corr - 1.0
             if mode == 'afr+trim' and trim is not None:
-                # trims have priority: where the ECU is actively trimming
-                # (non-zero) the wideband reads the already-compensated
-                # mixture, so the trim IS the correction; where trims sit at
-                # zero (open loop) the wideband error is the truth.
-                t = trim[mask]
-                corr = np.where(np.isfinite(t) & (t != 0), 1.0 + t / 100.0, corr)
+                # the wideband sees the mixture the trims already corrected
+                corr = corr * (1.0 + np.nan_to_num(trim[mask]) / 100.0)
         else:
             t = trim[mask] if trim is not None else np.zeros(int(mask.sum()))
             t = np.nan_to_num(t, nan=0.0)
@@ -214,6 +242,8 @@ class Tuner:
         nt = self.nt
         mean = np.zeros_like(self.W)
         weight = np.zeros_like(self.W)
+        if self.stored is None:
+            return mean, weight
         tlo, thi = self.stored['tlo'], self.stored['thi']
         frac = self.stored['frac']
         jx, jy, fx, fy = self.stored['jx'], self.stored['jy'], self.stored['fx'], self.stored['fy']
@@ -291,6 +321,20 @@ class Tuner:
                 'dmin': float(d.min()) if hit.any() else 0.0,
                 'dmax': float(d.max()) if hit.any() else 0.0,
             })
+
+    def revert(self):
+        """Put the original tables back; the histogram stays for inspection."""
+        self.new_raw = [r.copy() for r in self.orig_raw]
+        self.new = [o.copy() for o in self.orig]
+        for ts in self.table_stats:
+            ts.update(tuned=0, dmin=0.0, dmax=0.0)
+
+    def ve_hash(self, bindata):
+        """Fingerprint of the VE tables only (other edits do not matter)."""
+        h = hashlib.sha256()
+        for td in self.tables:
+            h.update(bindata[td.addr:td.addr + td.nbytes])
+        return h.hexdigest()[:16]
 
     def write_binary(self, orig_bytes):
         out = bytearray(orig_bytes)

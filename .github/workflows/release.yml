@@ -19,13 +19,34 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt pyinstaller pywebview
+          pip install -r requirements.txt pyinstaller pywebview pytest httpx
+      - name: Test
+        run: python -X utf8 -m pytest tests -q
       - name: Build standalone exe
         run: >
           python -m PyInstaller --onefile --noconsole server.py -i icon.ico
           -n MS43XVEAutoTuner --add-data "web;web"
           --collect-submodules uvicorn --collect-submodules webview
+      - name: Smoke-test the exe
+        shell: pwsh
+        run: |
+          $env:VE_DATA_DIR = Join-Path $env:RUNNER_TEMP 'smoke'
+          $p = Start-Process dist/MS43XVEAutoTuner.exe -ArgumentList '--no-ui', '--port', '8123' -PassThru
+          $ok = $false
+          foreach ($i in 1..60) {
+            try {
+              $h = Invoke-RestMethod http://127.0.0.1:8123/healthz
+              $page = Invoke-WebRequest http://127.0.0.1:8123/
+              if ($h.status -eq 'ok' -and $page.Content -match 'id="analyze"') { $ok = $true; break }
+            } catch { Start-Sleep 1 }
+          }
+          Stop-Process -Id $p.Id -Force
+          if (-not $ok) { throw 'the exe did not start' }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and "v$($h.version)" -ne $env:GITHUB_REF_NAME) {
+            throw "APP_VERSION $($h.version) does not match the tag $env:GITHUB_REF_NAME"
+          }
       - name: Attach to release
+        if: github.ref_type == 'tag'
         uses: softprops/action-gh-release@v2
         with:
           files: dist/MS43XVEAutoTuner.exe
