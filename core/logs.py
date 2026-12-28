@@ -1,7 +1,9 @@
 """CSV and XDL datalog loading and channel auto-detection."""
+import collections
 import csv
 import hashlib
 import io
+import itertools
 import re
 
 import numpy as np
@@ -53,6 +55,15 @@ _EXACT_ONLY = {'afr', 'lambda', 'wideband', 'wideband afr', 'wideband lambda',
                'time', 'time s', 'time ms'}
 
 
+# "MAP Sensor Voltage" or "MAP setpoint" is not the pressure in the manifold
+_NOT_PRESSURE = {'voltage', 'volt', 'volts', 'v', 'mv', 'target', 'setpoint', 'requested',
+                 'request', 'req', 'error', 'err', 'deviation'}
+
+# unit key -> (label, factor to kPa)
+MAP_UNITS = {'bar': ('Bar', 100.0), 'kpa': ('kPa', 1.0), 'mbar': ('mbar', 0.1),
+             'psi': ('psi', 6.894757)}
+
+
 def _matches(pattern, normed, unitn, exact_only):
     """Find a column by name (header first, then the units row if present)."""
     hit = next((i for i, nh in enumerate(normed) if nh == pattern), None)
@@ -95,9 +106,14 @@ def guess_channels(header, units=None):
     if len(unitn) != len(normed):
         unitn = []
     found = {}
+    no_map = {i for names in (normed, unitn) for i, n in enumerate(names)
+              if _NOT_PRESSURE & set(n.split())}
     for key, pats in CHANNEL_PATTERNS.items():
+        names, unames = normed, unitn
+        if key == 'map':
+            names, unames = (['' if i in no_map else n for i, n in enumerate(ns)] for ns in (normed, unitn))
         for p in pats:
-            hit = _matches(p, normed, unitn, p in _EXACT_ONLY)
+            hit = _matches(p, names, unames, p in _EXACT_ONLY)
             if hit is not None and hit not in found.values():
                 found[key] = hit
                 break
@@ -113,37 +129,62 @@ def guess_channels(header, units=None):
     return found
 
 
-def guess_map_scale(header, col, units=None):
+def _named_unit(text):
+    """Pressure unit named in a column header or units cell, or None."""
+    u = _norm(text)
+    for key, pattern in (('kpa', 'kpa'), ('mbar', 'mbar|millibar|hpa'), ('psi', 'psi'),
+                         ('bar', 'bar(?!o)')):       # not "barometric"
+        if re.search(pattern, u):
+            return key
+    return None
+
+
+def guess_map_scale(header, col, units=None, values=None):
+    """Factor to kPa: from the name or units row, otherwise from the values."""
     if col is None:
         return 100.0
-
-    def scale(text):
-        u = _norm(text)
-        if 'kpa' in u:
-            return 1.0
-        if 'bar' in u:
-            return 100.0
-        return None
-
-    if col < len(header):
-        s = scale(header[col])
-        if s is not None:
-            return s
-    if units and col < len(units):
-        s = scale(units[col])
-        if s is not None:
-            return s
-    return 100.0
+    for names in (header, units or []):
+        key = _named_unit(names[col]) if col < len(names) else None
+        if key:
+            return MAP_UNITS[key][1]
+    v = np.asarray(values if values is not None else [], dtype=np.float64)
+    v = v[np.isfinite(v) & (v > 0)]
+    if not len(v):
+        return 100.0
+    high = np.percentile(v, 95)            # bar stays below 6, mbar is in the hundreds
+    return MAP_UNITS['bar' if high < 6 else 'mbar' if high > 450 else 'kpa'][1]
 
 
-def _delimiter(text):
-    """Comma, or the semicolon / tab used by exports with a decimal comma."""
-    for line in text.splitlines()[:20]:
-        counts = {d: line.count(d) for d in (',', ';', '\t')}
-        best = max(counts, key=counts.get)
-        if counts[best]:
-            return best
+def _is_data(row):
+    """At least half of the filled cells are numbers (of either decimal style)."""
+    cells = [c for c in row if c.strip()]
+    return len(cells) >= 2 and 2 * sum(np.isfinite(_num(c, True)) for c in cells) >= len(cells)
+
+
+def _delimiter(lines):
+    """Comma, or the semicolon / tab used by exports with a decimal comma. Decided by
+    the data rows: a title such as "recorded on Sunday, December 27" has commas too."""
+    for d in ('\t', ';'):
+        rows = list(csv.reader(lines, delimiter=d))
+        width, n = collections.Counter(map(len, rows[-20:])).most_common(1)[0] if rows else (0, 0)
+        # both column names and numbers have to come out, or it is a ; inside some text
+        kinds = {_is_data(r) for r in rows if len(r) > 1}
+        if width > 1 and 2 * n >= len(rows[-20:]) and kinds == {True, False}:
+            return d
     return ','
+
+
+def _header_index(rows):
+    """Row with the column names: the first one above the data that is about as wide as
+    the widest there. Exporters write title lines before it, with or without commas."""
+    filled = []
+    for row in rows[:HEAD_ROWS]:
+        if _is_data(row):
+            break
+        filled.append(sum(1 for c in row if c.strip()))
+    if max(filled, default=0) >= 2:
+        return next(i for i, n in enumerate(filled) if n >= max(2, 0.75 * max(filled)))
+    return next((i for i, r in enumerate(rows) if sum(1 for c in r if c.strip()) >= 2), None)
 
 
 def _fit(row, n):
@@ -166,6 +207,9 @@ def _column(cells, decimal_comma=False):
     except ValueError:            # blanks, text or decimal commas in this column
         return np.fromiter((_num(c, decimal_comma) for c in cells),
                            dtype=np.float64, count=len(cells))
+
+
+HEAD_ROWS = 200           # titles and column names are looked for in here
 
 
 class LogFile:
@@ -196,17 +240,16 @@ class LogFile:
                 text = raw.decode('utf-8-sig')
             except UnicodeDecodeError:       # TunerPro writes the Windows codepage
                 text = raw.decode('cp1252', errors='replace')
-            delim = _delimiter(text)
-            rows = iter(csv.reader(io.StringIO(text, newline=''), delimiter=delim))
-            # Some exporters (TunerPro) write a free-text title line before the
-            # real header, e.g. "TunerPro Engine data log recorded on ...".
-            # The header is the first row with at least two non-empty cells.
-            for row in rows:
-                if sum(1 for c in row if c.strip()) >= 2:
-                    self.header = [c.strip() for c in row]
-                    break
+            start = itertools.islice(io.StringIO(text), HEAD_ROWS)
+            delim = _delimiter([ln for ln in start if ln.strip()])
+            rows = [r for r in csv.reader(io.StringIO(text, newline=''), delimiter=delim)
+                    if any(c.strip() for c in r)]
+            at = _header_index(rows)
+            if at is None:
+                raise ValueError('no row with column names found')
+            self.header = [c.strip() for c in rows[at]]
             ncols = len(self.header)
-            body = [r for r in rows if any(c.strip() for c in r)]
+            body = rows[at + 1:]
             # A units row directly under the header has no numbers.
             comma = delim != ','
             if body and not any(np.isfinite(_num(c, comma)) for c in body[0]):

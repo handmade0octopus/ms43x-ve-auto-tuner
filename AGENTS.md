@@ -82,7 +82,10 @@ legacy/          superseded PyQt desktop version, kept for reference only
   channel detection. Empty/out-of-range values are ignored; `-1` is honored
   (explicit "not available").
 - `state_store_path()` honors `VE_DATA_DIR`; desktop persistence only.
-- Uploads capped by `VE_MAX_UPLOAD_MB` (default 256).
+- Uploads capped by `VE_MAX_UPLOAD_MB` (default 256), also without a Content-Length. In web mode
+  Starlette's spool limit is raised above that cap, or uploads over 1 MB would touch the disk.
+- Desktop copies of dropped files live in `uploads/<content hash>/<name>`; `_prune_uploads()` removes
+  those without a recent-files entry. Never make such a folder the start folder of a dialog.
 
 ## Tuning semantics (do not change casually)
 
@@ -90,12 +93,20 @@ legacy/          superseded PyQt desktop version, kept for reference only
   (the wideband reads the mixture after the trims, so both parts count; the
   former "trim priority" ignored a remaining lean error); `trim` = `1+trim/100`
   only. `err` (E sums) intentionally stays the pure-AFR error.
+- The plausible window is stored in LAMBDA (`lamMin`/`lamMax`) and multiplied by stoich; a fixed AFR
+  window biases every fuel but gasoline.
+- `_eq_scale()` returns None for anything but a plain positive scale, and `load_xdf()` refuses such VE
+  tables/axes. Never fall back to 1.0: that wrote near-zero VE.
+- `apply()`: a written value never leaves ±max change; the XDF min/max only limits, it never forces.
+- The active VE table is numbered 1–8 by the ECU (`ip_nr_ip_ve__vo`, raw/256). Other values are
+  invalid, not 0-based: reject them.
 - Convert units before judging plausibility (lambda → AFR, ms → s), judge every
   bank on its own before averaging, and never compare samples across two logs.
 - The wideband delay defaults to 0; "Estimate" picks the shift with the smallest
   spread inside a cell and changes nothing if there is no clear minimum.
 - `ledger` records (log, VE before, VE after) hashes on every save/download; a
-  loaded log found on the ancestry of the loaded VE tables locks saving.
+  loaded log found on the ancestry of the loaded VE tables locks saving. So does a binary without a
+  known version string while a bundled definition reads it (`version_blocked()`).
 - The *active VE table* channel is fractional: 4.3 means 70% VE4 + 30% VE5
   (samples split between adjacent tables when `blend_tables` is on).
 - Only VE bytes of the output binary differ from the input — tests assert

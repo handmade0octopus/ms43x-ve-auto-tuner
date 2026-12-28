@@ -76,13 +76,17 @@
           </span>
         </div>
         <div class="frow">
-          <span>plausible AFR <span class="help" data-help="afrwin"></span></span>
+          <span>plausible lambda <span class="help" data-help="afrwin"></span></span>
           <span class="pair">
-            <input type="number" step="0.5" aria-label="minimum AFR" data-bind="params.afrMin" data-on:change="@post('/api/params')">
+            <input type="number" step="0.01" aria-label="minimum lambda" data-bind="params.lamMin" data-on:change="@post('/api/params')">
             <span class="dim">–</span>
-            <input type="number" step="0.5" aria-label="maximum AFR" data-bind="params.afrMax" data-on:change="@post('/api/params')">
-            <span class="small dim">AFR</span>
+            <input type="number" step="0.01" aria-label="maximum lambda" data-bind="params.lamMax" data-on:change="@post('/api/params')">
+            <span class="small dim">λ</span>
           </span>
+        </div>
+        <div class="frow">
+          <span></span>
+          <span class="small dim" data-text="'= AFR ' + ($params.lamMin * $params.stoich).toFixed(1) + '–' + ($params.lamMax * $params.stoich).toFixed(1)"></span>
         </div>
         <div class="frow">
           <label><input type="checkbox" data-bind="params.useClt" data-on:change="@post('/api/params')"> warm engine <span class="help" data-help="clt"></span></label>
@@ -181,13 +185,13 @@ var $id = function (id) { return document.getElementById(id); };
 
 // ---- help texts (? icons) ----
 var HELP_TEXT = {
-  units: "What the wideband channel in the log contains. Detected from the values when a log is loaded.\nAFR: 14.7 is stoichiometric. Lambda: 1.00 is stoichiometric.\nLambda is converted to AFR first, so all filters are entered in AFR.",
-  stoich: "Stoichiometric AFR of your fuel, used to convert between lambda and AFR.\nE0 14.7 · E10 14.1 · E25 13.5 · E85 9.8.\nWith high ethanol content also lower the plausible AFR window.",
+  units: "What the wideband channel in the log contains. Detected from the values when a log is loaded.\nAFR: 14.7 is stoichiometric. Lambda: 1.00 is stoichiometric.\nLambda is converted to AFR with the stoich AFR below.",
+  stoich: "Stoichiometric AFR of your fuel, used to convert between lambda and AFR.\nE0 14.7 · E10 14.1 · E25 13.5 · E85 9.8.\nThe plausible window is entered in lambda, so it fits every fuel.",
   delay: "Exhaust gas has to travel to the wideband and the sensor needs time to respond. During that time engine speed and load move on, so the reading ends up in the wrong cell.\nThis setting pairs every operating point with the reading that arrives this much later. Typical: 100–350 ms.\nEstimate finds the value at which samples of the same cell agree best.",
   bank: "Which bank's wideband and fuel trims are used. With both, a bank whose reading is implausible is left out for that sample.",
-  mapunit: "Unit of the manifold pressure channel. Detected from the column name where possible.",
+  mapunit: "Unit of the manifold pressure channel. Detected from the column name, or from the values if the name has no unit. hPa is the same as mbar; psi means absolute pressure, not gauge.",
   rpm: "Keep only samples inside this engine-speed window, for example to ignore cranking.",
-  afrwin: "Readings outside this window are discarded: cold or failed sensors and readings at the end of the sensor range. Each bank is judged on its own.",
+  afrwin: "Readings outside this window are discarded (lambda 1.00 is stoichiometric, the AFR below it follows the stoich AFR): cold or failed sensors and readings at the end of the sensor range. Each bank is judged on its own.",
   rules: "Only samples for which ALL comparisons are true are used. Example: accelerator pedal > 1 ignores closed throttle.\nMissing values never pass. A rule follows its column by name when you load a different kind of log.",
   inj: "During overrun the injectors are off and the wideband only sees air. Samples with an injection time below this limit are skipped. Needs an injection time channel.",
   clt: "Skips samples from a cold engine, where enrichment and poor combustion hide the real VE error.",
@@ -195,7 +199,7 @@ var HELP_TEXT = {
   strength: "Share of the calculated correction that is applied. 50% is safer but needs more iterations.",
   maxchg: "Limit for the change of a single cell in one pass. 10–15% for the first passes, 5% for the last ones.",
   minsamp: "A cell is only changed once this many samples have accumulated in it. One sample counts 1.0 in total, shared by the cells around it.",
-  smooth: "Mixes the correction of each cell with its neighbours. Reduces noise, but also blurs real differences. 0 = off, 20–30% for noisy data.",
+  smooth: "Mixes the correction of each cell with its neighbours. A neighbour with few samples counts less. Reduces noise, but also blurs real differences. 0 = off, 20–30% for noisy data.",
   blend: "The ECU interpolates between the VE tables as VANOS moves: 4.3 means 70% table 4 and 30% table 5.\nOn: samples are split the same way (recommended). Off: each sample goes to the nearest table."
 };
 (function () {
@@ -284,8 +288,8 @@ function overlay(text, percent) {
 }
 function upload(files) {
   if (!files.length) return;
-  var fd = new FormData(), times = {};
-  files.forEach(function (f) { fd.append('files', f, f.name); times[f.name] = f.lastModified; });
+  var fd = new FormData(), times = [];
+  files.forEach(function (f) { fd.append('files', f, f.name); times.push(f.lastModified); });
   fd.append('mtimes', JSON.stringify(times));
   var x = new XMLHttpRequest();
   x.open('POST', '/api/upload');

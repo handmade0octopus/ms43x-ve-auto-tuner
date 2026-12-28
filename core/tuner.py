@@ -20,6 +20,15 @@ import numpy as np
 
 from .samples import slew
 
+# Absolute manifold pressure of a running engine. Wider than any real log: it is there
+# to catch a wrong unit or a voltage channel (100 kPa read as mbar is 10), not to judge
+# samples.
+MAP_KPA = (10.5, 450.0)
+# The ECU numbers its VE tables from 1 (ip_nr_ip_ve__vo); allow for rounding only.
+TABLE_TOLERANCE = 0.05
+# A neighbour cell counts fully in the smoothing from this many samples on.
+SMOOTH_FULL = 50.0
+
 
 class Tuner:
     def __init__(self):
@@ -38,6 +47,7 @@ class Tuner:
         self.table_stats = []
         self.stored = None        # binning of the last analysis (parameter views)
         self.nt = 0
+        self.reverted = False     # the original tables were put back by the user
 
     # ---- binary ----
     def read_tables(self, bindata, tables, xaxis, yaxis):
@@ -96,6 +106,11 @@ class Tuner:
         with np.errstate(invalid='ignore'):
             m2 = mask & (rpm >= params['rpm_min']) & (rpm <= params['rpm_max'])
         reasons['RPM out of range'] = int((mask & ~m2).sum()); mask = m2
+        with np.errstate(invalid='ignore'):
+            m2 = mask & (mp >= MAP_KPA[0]) & (mp <= MAP_KPA[1])
+            reasons['MAP implausible'] = int((mask & ~m2).sum()); mask = m2
+            m2 = mask & (avt >= 1 - TABLE_TOLERANCE) & (avt <= self.nt + TABLE_TOLERANCE)
+        reasons['VE table out of range'] = int((mask & ~m2).sum()); mask = m2
         if use_afr:
             m2 = mask & (afr >= params['afr_min']) & (afr <= params['afr_max'])
             reasons['AFR implausible'] = int((mask & ~m2).sum()); mask = m2
@@ -152,6 +167,20 @@ class Tuner:
             reasons['transient (rpm/map slew)'] = int((mask & ~m2).sum()); mask = m2
         return mask, reasons
 
+    @staticmethod
+    def correction(samples, mask, mode):
+        """(correction factor, remaining mixture error) of the kept samples."""
+        trim = samples.get('trim')
+        trim = np.zeros(int(mask.sum())) if trim is None else np.nan_to_num(trim[mask])
+        if mode == 'trim':
+            return 1.0 + trim / 100.0, trim / 100.0
+        corr = samples['afr'][mask] / samples['target'][mask]
+        err = corr - 1.0
+        if mode == 'afr+trim':
+            # the wideband sees the mixture the trims already corrected
+            corr = corr * (1.0 + trim / 100.0)
+        return corr, err
+
     def analyze(self, samples, params):
         """samples: dict of np arrays (rpm, mapkpa, avt, afr, target, trim).
         'time' is in seconds, 'log_id' tells the logs apart.
@@ -166,7 +195,6 @@ class Tuner:
 
         rpm = samples['rpm']; mp = samples['mapkpa']; avt = samples['avt']
         afr = samples.get('afr'); tgt = samples.get('target')
-        trim = samples.get('trim')
         mode = params.get('corr_mode', 'afr')
         use_afr = mode in ('afr', 'afr+trim')
         mask, reasons = self.filter_samples(samples, params)
@@ -179,10 +207,7 @@ class Tuner:
         if not mask.any():
             return
 
-        tv0 = avt[mask]
-        if np.nanmax(tv0) < 1.0:          # 0-based table index logging
-            tv0 = tv0 + 1.0
-        tvc = np.clip(tv0, 1.0, float(nt))     # continuous 1..nt (VANOS blend)
+        tvc = np.clip(avt[mask], 1.0, float(nt))     # continuous 1..nt (VANOS blend)
         tlo = np.clip(np.floor(tvc).astype(int) - 1, 0, nt - 1)   # 0-based lower table
         frac = tvc - np.floor(tvc)          # blend weight of the upper table
         thi = np.clip(tlo + 1, 0, nt - 1)
@@ -194,18 +219,7 @@ class Tuner:
         x = np.clip(rpm[mask], r[0], r[-1])
         y = np.clip(mp[mask], m[0], m[-1])
 
-        # per-sample correction factor
-        if use_afr:
-            corr = afr[mask] / tgt[mask]
-            err = corr - 1.0
-            if mode == 'afr+trim' and trim is not None:
-                # the wideband sees the mixture the trims already corrected
-                corr = corr * (1.0 + np.nan_to_num(trim[mask]) / 100.0)
-        else:
-            t = trim[mask] if trim is not None else np.zeros(int(mask.sum()))
-            t = np.nan_to_num(t, nan=0.0)
-            corr = 1.0 + t / 100.0
-            err = corr - 1.0
+        corr, err = self.correction(samples, mask, mode)
 
         jx = np.clip(np.searchsorted(r, x, side='right') - 1, 0, len(r) - 2)
         fx = (x - r[jx]) / (r[np.minimum(jx + 1, len(r) - 1)] - r[jx])
@@ -269,17 +283,21 @@ class Tuner:
             hit = self.W[t] > 0
             f = np.where(hit, self.C[t] / np.maximum(self.W[t], 1e-9), 1.0)
             if smoothing > 0 and hit.any():
-                # 4-neighbour weighted average with edge padding (no wrap-around)
+                # 4-neighbour weighted average with edge padding (no wrap-around).
+                # A neighbour with less evidence than the cell itself counts less,
+                # so a single stray sample cannot move a well covered cell.
                 fp = np.pad(f, 1, mode='edge')
-                hp = np.pad(hit.astype(float), 1, mode='constant')
+                hp = np.pad(self.W[t], 1, mode='constant')
+                own = np.clip(self.W[t], 1e-9, SMOOTH_FULL)
                 acc = f * hit * 2.0
                 wacc = hit.astype(float) * 2.0
                 for sf, sh in ((fp[2:, 1:-1], hp[2:, 1:-1]),
                                (fp[:-2, 1:-1], hp[:-2, 1:-1]),
                                (fp[1:-1, 2:], hp[1:-1, 2:]),
                                (fp[1:-1, :-2], hp[1:-1, :-2])):
-                    acc = acc + sf * sh
-                    wacc = wacc + sh
+                    trust = np.minimum(1.0, sh / own)
+                    acc = acc + sf * trust
+                    wacc = wacc + trust
                 smooth = np.where(wacc > 0, acc / np.maximum(wacc, 1e-9), f)
                 a = smoothing / 100.0
                 f = np.where(hit, (1 - a) * f + a * smooth, f)
@@ -295,6 +313,7 @@ class Tuner:
         self.new = []
         self.new_raw = []
         self.table_stats = []
+        self.reverted = False
         for t, td in enumerate(self.tables):
             old = self.orig[t]
             raw = self.orig_raw[t]
@@ -306,8 +325,11 @@ class Tuner:
             # exceeds max_change even after 1/1024 quantisation
             rlo = np.ceil(raw * (1.0 - maxd) - 1e-9).astype(np.int64)
             rhi = np.floor(raw * (1.0 + maxd) + 1e-9).astype(np.int64)
-            rlo = np.maximum(rlo, lo)
-            rhi = np.minimum(np.maximum(rhi, rlo), hi)
+            # The range of the definition limits the result, but never forces a
+            # value: a cell already outside it may stay or move back towards it.
+            # rlo <= raw <= rhi holds in any case.
+            rlo = np.maximum(rlo, np.minimum(lo, raw))
+            rhi = np.minimum(rhi, np.maximum(hi, raw))
             newraw = np.where(hit, np.clip(np.rint(raw * adj), rlo, rhi), raw).astype(np.int64)
             self.new_raw.append(newraw)
             self.new.append(newraw * td.scale)
@@ -326,6 +348,7 @@ class Tuner:
         """Put the original tables back; the histogram stays for inspection."""
         self.new_raw = [r.copy() for r in self.orig_raw]
         self.new = [o.copy() for o in self.orig]
+        self.reverted = True
         for ts in self.table_stats:
             ts.update(tuned=0, dmin=0.0, dmax=0.0)
 

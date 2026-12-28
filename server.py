@@ -22,6 +22,7 @@ import math
 import os
 import re
 import secrets
+import shutil
 import sys
 import threading
 import time
@@ -32,19 +33,22 @@ import numpy as np
 from fastapi import FastAPI, Depends, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.formparsers import MultiPartParser
 
 from datastar_py import ServerSentEventGenerator as SSE
 from datastar_py.fastapi import DatastarResponse, read_signals
 
 from core import (parse_xdf_data, find_ve_family, resolve_axis, LogFile,
                   guess_channels, guess_map_scale, find_column, Tuner,
-                  read_bytes_robust, write_bytes_robust, CHANNEL_LABELS, firmware)
+                  read_bytes_robust, write_bytes_robust, CHANNEL_LABELS, MAP_UNITS,
+                  firmware, unsupported_equation)
 from core.logs import _norm
 from core.samples import (combine_banks, in_cell_scatter, looks_like_lambda,
                           shift_earlier, time_to_seconds)
+from core.tuner import MAP_KPA
 
 APP_NAME = "MS43X VE auto-tuner"
-APP_VERSION = "0.3.1"
+APP_VERSION = "0.3.2"
 APP_SUMMARY = ("Free tool that corrects the VE tables of the MS43X custom firmware (BMW Siemens MS43, M54) "
                "from your datalogs. Load the binary and a log, check the changes, save a corrected file. "
                "Also moves tunes between MS43X001 and MS43X002.")
@@ -87,7 +91,8 @@ CORR_MODES = ('afr', 'afr+trim', 'trim')
 OVERVIEW, ALL_TABLES = -1, 0           # show_table values; 1..N = one VE table
 
 PARAM_DEFAULTS = {
-    'rpmMin': 300, 'rpmMax': 7500, 'afrMin': 10.0, 'afrMax': 19.0,
+    'rpmMin': 300, 'rpmMax': 7500,
+    'lamMin': 0.68, 'lamMax': 1.29,        # 10 ... 19 AFR on gasoline, valid for any fuel
     'useClt': True, 'cltMin': 60.0,
     'useDfco': True, 'injMin': 0.5,
     'useTrans': False, 'transRpm': 2.0, 'transMap': 200.0,
@@ -96,7 +101,7 @@ PARAM_DEFAULTS = {
     'smoothing': 0.0, 'blend': True, 'stoich': 14.7,
 }
 PARAM_LIMITS = {
-    'rpmMin': (0, 12000), 'rpmMax': (100, 12000), 'afrMin': (4, 30), 'afrMax': (4, 30),
+    'rpmMin': (0, 12000), 'rpmMax': (100, 12000), 'lamMin': (0.3, 3), 'lamMax': (0.3, 3),
     'cltMin': (-40, 150), 'injMin': (0, 10), 'transRpm': (0.1, 100), 'transMap': (1, 10000),
     'afrDelay': (0, 1500), 'strength': (0, 100), 'maxChange': (0, 50),
     'minSamples': (0.5, 100000), 'smoothing': (0, 100), 'stoich': (5, 20),
@@ -111,10 +116,15 @@ CHANNEL_KEYS = ['rpm', 'map', 'vetable', 'afrtarget', 'afr1', 'afr2',
 WEB_MODE = bool(os.environ.get('VE_WEB') or '--web' in sys.argv[1:])
 # Address of a public instance. Only then may search engines list it and do shared
 # links get a preview; private instances and the desktop app stay unlisted.
-PUBLIC_URL = os.environ.get('VE_PUBLIC_URL', '').strip().rstrip('/') if WEB_MODE else ''
+# (docker run --env-file keeps quotes, Compose removes them)
+PUBLIC_URL = os.environ.get('VE_PUBLIC_URL', '').strip(' "\'').rstrip('/') if WEB_MODE else ''
 MB = 1024 * 1024
 # total upload size accepted by /api/upload (guard for public deployments)
 MAX_UPLOAD = int(os.environ.get('VE_MAX_UPLOAD_MB', '256')) * MB
+if WEB_MODE:
+    # Starlette moves uploads above 1 MB to a temporary file; keep them in memory
+    # (the second name is the one older versions use)
+    MultiPartParser.spool_max_size = MultiPartParser.max_file_size = MAX_UPLOAD + MB
 # web mode memory guards: parsed logs of one session / of all sessions together
 MAX_SESSION_BYTES = int(os.environ.get('VE_MAX_SESSION_MB', '384')) * MB
 MAX_TOTAL_BYTES = int(os.environ.get('VE_MAX_TOTAL_MB', '1024')) * MB
@@ -179,6 +189,7 @@ class AppState:
         # tune history: which log already shaped which binary (hashes only)
         self.ledger = []                   # [{'log', 've_in', 've_out', 'bin'}]
         self.reuse_ack = False
+        self.version_ack = False           # binary of an unknown firmware version accepted
         # persistence (desktop only — web sessions keep everything in memory)
         self.store = None if WEB_MODE else state_store_path()
         self.recent = {'xdf': [], 'bin': [], 'log': []}
@@ -196,6 +207,10 @@ class AppState:
         if not WEB_MODE:
             name = os.path.realpath(os.path.abspath(name))
         return os.path.normcase(name)
+
+    def uploads_dir(self):
+        """Desktop: copies of dropped files, one folder per content."""
+        return os.path.join(os.path.dirname(os.path.abspath(self.store)), 'uploads')
 
     def _load_store(self):
         if WEB_MODE or not self.store:
@@ -234,8 +249,16 @@ class AppState:
                 self.rules = []
                 self.rules_seeded = False
             self.rules_seed_ver = 2
-        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        except OSError:                    # first start
             pass
+        except (ValueError, TypeError, KeyError, AttributeError):
+            # keep the damaged file: the next save would overwrite it for good
+            try:
+                os.replace(self.store, self.store + '.damaged')
+            except OSError:
+                pass
+            self.log("!! The stored settings could not be read. Recent files, filter rules and the record of "
+                     "logs already used start empty, so check yourself that no log is applied twice.")
 
     def save_store(self):
         if WEB_MODE or not self.store:
@@ -262,7 +285,8 @@ class AppState:
         del lst[10:]
         if not WEB_MODE:
             d = os.path.dirname(name)
-            if d:
+            # the folder of a stored copy is no place to open or save files in
+            if d and not (self._recent_key(d) + os.sep).startswith(self._recent_key(self.uploads_dir()) + os.sep):
                 self.dirs[kind] = d
             self.save_store()
 
@@ -329,27 +353,36 @@ STATE = _StateProxy()
 # native file dialog: runs in a short-lived SUBPROCESS so the dialog always has
 # its own main thread (works identically in windowed/terminal/dev modes).
 # -----------------------------------------------------------------------------
-def _pick_via_subprocess(kind, initial_dir):
+def _dialog_process(args):
+    """Run this program as a dialog process. Returns the chosen paths; empty after
+    cancel and after an error, which is reported."""
     import subprocess
     import tempfile
-    outfile = os.path.join(tempfile.gettempdir(), f"ve_pick_{os.getpid()}_{int(time.time() * 1000)}.json")
-    if getattr(sys, "frozen", False):
-        cmd = [sys.executable, "--pick", kind, "--out", outfile]
-    else:
-        cmd = [sys.executable, os.path.abspath(__file__), "--pick", kind,
-               "--out", outfile, "--dir", initial_dir or ""]
+    outfile = os.path.join(tempfile.gettempdir(), f"ve_dialog_{os.getpid()}_{time.time_ns()}.json")
+    cmd = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, os.path.abspath(__file__)]
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     try:
-        subprocess.run(cmd, timeout=1800, creationflags=flags,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if os.path.exists(outfile):
-            with open(outfile, "r", encoding="utf-8") as f:
-                paths = json.load(f)
-            os.remove(outfile)
-            return [str(p) for p in paths if p]
+        proc = subprocess.run(cmd + args + ["--out", outfile], timeout=1800, creationflags=flags,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if not os.path.exists(outfile):
+            raise RuntimeError(f"the dialog ended unexpectedly (code {proc.returncode})")
+        with open(outfile, "r", encoding="utf-8") as f:
+            res = json.load(f)
+        if isinstance(res, dict):
+            raise RuntimeError(res["error"])
+        return [str(p) for p in res if p]
     except Exception as e:  # noqa: BLE001
-        STATE.log(f"!! File dialog error: {type(e).__name__}: {e}")
-    return []
+        STATE.log(f"!! {'Saving failed' if '--save' in args else 'File dialog error'}: {e}")
+        return []
+    finally:
+        try:
+            os.remove(outfile)
+        except OSError:
+            pass
+
+
+def _pick_via_subprocess(kind, initial_dir):
+    return _dialog_process(["--pick", kind, "--dir", initial_dir or ""])
 
 
 def request_files(kind):
@@ -427,6 +460,11 @@ def load_xdf(path=None, *, name=None, data=None, mtime=None):
         STATE.log(f"!! {base_name} has no MAP-based VE tables (ve_1 … ve_8). "
                   "Use a definition of the MS43X firmware.")
         return False
+    bad = unsupported_equation(family, tables)
+    if bad:
+        STATE.log(f"!! {base_name} cannot be used: the equation \"{bad[1]}\" of {bad[0]} is not a plain "
+                  "scale such as 0.5*X or X/1024.")
+        return False
     STATE.push_recent('xdf', disp)
     STATE.remember_file('xdf', disp, data, mtime)
     STATE.log(f"XDF loaded: {base_name} ({len(tables)} tables, "
@@ -497,6 +535,7 @@ def load_bin(path=None, *, name=None, data=None, mtime=None, match=True, recent=
         STATE.builtin = STATE.xdf_path = builtin
         STATE.xdf_base, STATE.xdf_tables, STATE.ve_tables = base, tables, family
     STATE.tuner = tuner
+    STATE.version_ack = False
     STATE.pending_bin = STATE.update = None
     STATE.bin_recent = recent
     STATE.bin_path = disp
@@ -512,7 +551,16 @@ def load_bin(path=None, *, name=None, data=None, mtime=None, match=True, recent=
     STATE.log(f"Binary loaded: {base_name} ({len(data)//1024} KB, "
               f"{'big' if t.big else 'little'}-endian, MAP {t.map_ax.min():.0f}-{t.map_ax.max():.0f} kPa, "
               f"RPM {t.rpm_ax.min():.0f}-{t.rpm_ax.max():.0f})")
+    if version_unknown():
+        STATE.log(f"!! {base_name} does not name a known MS43X version. It is read with the {builtin} definition, "
+                  "which may be the wrong one.")
     return True
+
+
+def version_unknown():
+    """A bundled definition reads a binary that does not say it belongs to it."""
+    return bool(STATE.builtin and STATE.bin_data is not None
+                and firmware.version_of(STATE.bin_data) is None)
 
 
 def _wait_for_definition(path, name, data, mtime):
@@ -579,7 +627,7 @@ def _new_log_layout():
     Further logs share its columns, so manual mapping survives adding them."""
     lg = STATE.logs[0]
     STATE.channels = guess_channels(lg.header, lg.units)
-    STATE.map_scale = guess_map_scale(lg.header, STATE.channels.get('map'), lg.units)
+    _detect_map_scale()
     STATE.param_view = None
     if STATE.delay_auto:                   # estimated for another logger
         STATE.params['afrDelay'] = 0
@@ -588,6 +636,12 @@ def _new_log_layout():
     _detect_units()
     _bind_rules()
     _seed_rules()
+
+
+def _detect_map_scale():
+    lg, ci = STATE.logs[0], STATE.channels.get('map')
+    STATE.map_scale = guess_map_scale(lg.header, ci, lg.units,
+                                      _column_values(ci) if ci is not None else None)
 
 
 def _detect_units():
@@ -747,7 +801,8 @@ def tuner_params():
     s = STATE.params
     p = {
         'rpm_min': min(s['rpmMin'], s['rpmMax']), 'rpm_max': max(s['rpmMin'], s['rpmMax']),
-        'afr_min': min(s['afrMin'], s['afrMax']), 'afr_max': max(s['afrMin'], s['afrMax']),
+        'afr_min': min(s['lamMin'], s['lamMax']) * s['stoich'],
+        'afr_max': max(s['lamMin'], s['lamMax']) * s['stoich'],
         'use_clt': s['useClt'], 'clt_min': s['cltMin'],
         'use_dfco': s['useDfco'], 'inj_min': s['injMin'],
         'use_transient': s['useTrans'], 'trans_rpm': s['transRpm'], 'trans_map': s['transMap'],
@@ -791,6 +846,9 @@ def run_analysis():
     return True
 
 
+TRIM_WARNING = 2.0                         # %, mean trim that is worth a remark
+
+
 def _analysis_notes(p, samples):
     """Sanity checks worth telling the user about: [(level, html)]."""
     notes = []
@@ -811,8 +869,25 @@ def _analysis_notes(p, samples):
                              f"<b>{esc(worst)}</b>."))
     elif int((sum(np.asarray(w).sum(axis=1) for w in tun.W) > 0).sum()) <= 1:
         notes.append(('bad', "All samples landed in one MAP row — check the <b>Manifold pressure</b> channel "
-                             "and the Bar / kPa setting."))
+                             "and its unit."))
+    lost = st['reasons'].get('MAP implausible', 0)
+    if lost > 0.05 * st['total']:
+        notes.append(('bad', f"{lost:,} samples have a manifold pressure outside {MAP_KPA[0]:g}–{MAP_KPA[1]:g} kPa. Check "
+                             "the <b>Manifold pressure</b> channel and its unit under Channel mapping."))
+    lost = st['reasons'].get('VE table out of range', 0)
+    if lost > 0.01 * st['total']:
+        notes.append(('warn', f"{lost:,} samples were left out because their <b>Active VE table</b> is not between 1 and "
+                              f"{tun.nt}. Check that channel if this is unexpected."))
     trim = samples.get('trim')
+    if p['corr_mode'] == 'afr' and trim is not None and st['used']:
+        # mean per cell first: a trim that only swings around zero is harmless
+        mean, weight = tun.param_means(trim[tun.stored['mask']])
+        size = float((np.abs(mean) * weight).sum() / weight.sum())
+        if size >= TRIM_WARNING:
+            notes.append(('warn', f"The fuel trims were active in these logs ({size:.1f}% on average), but <b>Wideband AFR</b> "
+                                  "ignores them. The part of the error they already correct is missing from the result. "
+                                  '<button class="linkbtn" data-on:click="@post(\'/api/corrmode/afr+trim\')">'
+                                  "Use AFR × fuel trims</button>"))
     if p['corr_mode'] != 'afr' and (trim is None or np.nanmax(np.abs(trim)) < 0.01):
         notes.append(('bad' if p['corr_mode'] == 'trim' else 'info',
                       "All fuel trims in these logs are zero"
@@ -855,7 +930,8 @@ def estimate_delay():
         cells = (np.digitize(s['rpm'][mask], tun.rpm_ax) * 10000
                  + np.digitize(s['mapkpa'][mask], tun.map_ax) * 100
                  + np.rint(s['avt'][mask]).astype(int))
-        curve.append(in_cell_scatter(s['afr'][mask] / s['target'][mask], cells))
+        # judged by the same factor the analysis is going to use
+        curve.append(in_cell_scatter(tun.correction(s, mask, p['corr_mode'])[0], cells))
     best = int(np.argmin(curve))
     gain = 1 - curve[best] / curve[0] if curve[0] > 0 else 0
     if best == len(curve) - 1 or gain < 0.03:
@@ -931,6 +1007,10 @@ def reuse_blocked():
     return bool(reused_logs()) and not STATE.reuse_ack
 
 
+def version_blocked():
+    return version_unknown() and not STATE.version_ack
+
+
 def remember_tune(blob):
     """The tuned binary left the app: note which logs shaped it."""
     tun = STATE.tuner
@@ -953,7 +1033,7 @@ def changed_cells():
 
 
 def can_save():
-    return changed_cells() > 0 and not reuse_blocked()
+    return changed_cells() > 0 and not reuse_blocked() and not version_blocked()
 
 
 # -----------------------------------------------------------------------------
@@ -1113,7 +1193,8 @@ def filerows_frag():
         info = '<span class="warn small">does not fit the built-in definitions — add its XDF</span>'
     else:
         info = (f'<span class="dim small">{version + " · " if version else ""}'
-                f'{len(STATE.bin_data or b"") // 1024} KB</span>')
+                f'{len(STATE.bin_data or b"") // 1024} KB</span>'
+                + ('<span class="warn small">unknown version</span>' if version_unknown() else ''))
     body = f'<b title="{esc(path)}">{_base(path)}</b>{info}' if path else '<span class="dim">no .bin loaded</span>'
     rows = [f'<div class="filerow ok"><span class="filekind">Definition</span>'
             f'<span class="fileinfo">{_definition_select()}</span>{_picker("xdf", "Own XDF…", "btn mini")}</div>',
@@ -1221,7 +1302,8 @@ def mapunit_frag():
     if not STATE.logs:
         return ''
     return ('<div class="frow"><span>pressure logged in <span class="help" data-help="mapunit"></span></span>'
-            + _seg([('bar', 'Bar'), ('kpa', 'kPa')], 'bar' if STATE.map_scale == 100.0 else 'kpa',
+            + _seg([(k, label) for k, (label, _) in MAP_UNITS.items()],
+                   next((k for k, (_, f) in MAP_UNITS.items() if f == STATE.map_scale), ''),
                    '/api/mapunit/') + '</div>')
 
 
@@ -1457,6 +1539,12 @@ def _minimap(t):
 
 def banners_frag():
     out = []
+    if version_unknown():
+        out.append(('bad', f'<b>{_base(STATE.bin_path)}</b> does not name a known MS43X version. It was read with the '
+                           f'{STATE.builtin} definition; if that is the wrong one, a saved file is damaged. Add the XDF of '
+                           'your firmware, or compare the original VE values with TunerPro first. '
+                           + ('Saving was unlocked by you.' if STATE.version_ack else
+                              f'<button class="linkbtn" {_post("/api/ack-version")}>Unlock saving anyway</button>')))
     used = reused_logs()
     if used:
         names = ', '.join(esc(n) for n in used)
@@ -1490,7 +1578,9 @@ def overview_frag():
     mean = float(changes.mean()) * 100 if changes.size else 0.0
     limit = STATE.params['maxChange'] / 100.0
     capped = int((changes >= limit - 0.004).sum()) if limit else 0
-    if not changes.size:
+    if tun.reverted:
+        verdict = 'original tables restored'
+    elif not changes.size:
         verdict = 'nothing tuned yet'
     elif mean < 3:
         verdict = 'close to target'
@@ -1686,7 +1776,7 @@ def main_frag():
     else:
         facs = tun.factors(STATE.params['smoothing'])
         body = [table_frag(i, facs) for i in which]
-    severe = banners_frag() if reused_logs() or not tun.stats['used'] else ''
+    severe = banners_frag() if reused_logs() or version_unknown() or not tun.stats['used'] else ''
     return (f'{nav}{toolbar}<div class="tabcontent">{severe}'
             + ''.join(f'<section class="vecard">{b}</section>' for b in body)
             + (f'<p class="dim">No log coverage: {", ".join(f"VE {i + 1}" for i in blank)}</p>' if blank else '')
@@ -2177,6 +2267,18 @@ async def api_refresh(signals: dict = Depends(read_signals)):
     return everything()
 
 
+class _UploadTooBig(Exception):
+    pass
+
+
+def _upload_mtime(mtimes, index, name):
+    try:
+        ms = mtimes[index] if isinstance(mtimes, list) else mtimes.get(name)
+        return float(ms) / 1000.0 if ms and math.isfinite(float(ms)) else None
+    except (IndexError, AttributeError, TypeError, ValueError):
+        return None
+
+
 @app.post("/api/upload")
 async def api_upload(request: Request):
     """Drag & drop / upload target. Web mode keeps everything in RAM; the
@@ -2188,17 +2290,31 @@ async def api_upload(request: Request):
             return too_big
     except ValueError:
         return Response(status_code=400)
-    form = await request.form()
-    try:                              # {file name: last modified, ms since epoch}
+    received = 0
+
+    async def limited():
+        """Not every client announces the size: stop reading at the limit."""
+        nonlocal received
+        msg = await request.receive()
+        received += len(msg.get('body') or b'')
+        if received > MAX_UPLOAD + MB:
+            raise _UploadTooBig
+        return msg
+    try:
+        form = await Request(request.scope, limited).form()
+    except _UploadTooBig:
+        return too_big
+    # last modified, ms since epoch: a list in the order of the files, or {name: time}
+    try:
         mtimes = json.loads(str(form.get('mtimes') or '{}'))
-        mtimes = {str(k): float(v) / 1000.0 for k, v in mtimes.items() if v}
-    except (ValueError, TypeError, AttributeError):
+    except ValueError:
         mtimes = {}
     files = {'xdf': [], 'bin': [], 'log': []}
-    total = 0
+    total, index = 0, -1
     for _key, field in form.multi_items():
         if not hasattr(field, 'read'):
             continue
+        index += 1
         name = re.split(r'[\\/]', field.filename or '')[-1]
         data = await field.read()
         total += len(data)
@@ -2212,7 +2328,7 @@ async def api_upload(request: Request):
         if kind is None:
             STATE.log(f"!! {name} ignored — expected .xdf, .bin, .csv or .xdl.")
             continue
-        files[kind].append((name, data, mtimes.get(name)))
+        files[kind].append((name, data, _upload_mtime(mtimes, index, name)))
     async with STATE.alock:
         await asyncio.to_thread(_load_uploads, files)
     if WEB_MODE:
@@ -2230,17 +2346,18 @@ def _load_uploads(files):
         if files['log']:
             add_log_files(files['log'])
         return
-    folder = os.path.join(os.path.dirname(STATE.store), 'uploads')
-    os.makedirs(folder, exist_ok=True)
     for kind in ('xdf', 'bin', 'log'):
         paths = []
         for name, data, mtime in files[kind]:
-            path = os.path.join(folder, re.sub(r'[^\w .()-]', '_', name))
+            # one folder per content: files of the same name must not replace each other
+            path = os.path.join(STATE.uploads_dir(), hashlib.sha256(data).hexdigest()[:16],
+                                re.sub(r'[^\w .()-]', '_', name))
             try:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
                 write_bytes_robust(path, data)
                 if mtime:                      # keep the age for the old-log check
                     os.utime(path, (mtime, mtime))
-            except OSError as e:
+            except (OSError, OverflowError) as e:
                 STATE.log(f"!! Could not store {name}: {e}")
                 continue
             paths.append(path)
@@ -2249,6 +2366,23 @@ def _load_uploads(files):
         else:
             for p in paths:
                 _load_paths(kind, [p])
+    _prune_uploads()
+
+
+def _prune_uploads():
+    """Drop stored copies that no recent-files entry points to any more. Only folders
+    made by _load_uploads() that still hold nothing but that one copy."""
+    folder = STATE.uploads_dir()
+    keep = {STATE._recent_key(os.path.dirname(p)) for lst in STATE.recent.values() for p in lst}
+    try:
+        with os.scandir(folder) as entries:
+            old = [e.path for e in entries if e.is_dir() and re.fullmatch(r'[0-9a-f]{16}', e.name)
+                   and STATE._recent_key(e.path) not in keep]
+        for path in old:
+            if len(os.listdir(path)) == 1:
+                shutil.rmtree(path, ignore_errors=True)
+    except OSError:
+        pass
 
 
 @app.post("/api/logs/remove/{i}")
@@ -2287,8 +2421,7 @@ async def api_channel(signals: dict = Depends(read_signals)):
     if any(before.get(k) != STATE.channels.get(k) for k in ('afr1', 'afr2')):
         _detect_units()
     if before.get('map') != STATE.channels.get('map') and STATE.logs:
-        STATE.map_scale = guess_map_scale(STATE.logs[0].header, STATE.channels.get('map'),
-                                          STATE.logs[0].units)
+        _detect_map_scale()
     return await _settings_changed('logs', 'source', **fixed)
 
 
@@ -2313,8 +2446,8 @@ async def api_afrsrc(s: str, signals: dict = Depends(read_signals)):
 @app.post("/api/mapunit/{u}")
 async def api_mapunit(u: str, signals: dict = Depends(read_signals)):
     _, fixed = _sync(signals)
-    if u in ('bar', 'kpa'):
-        STATE.map_scale = 100.0 if u == 'bar' else 1.0
+    if u in MAP_UNITS:
+        STATE.map_scale = MAP_UNITS[u][1]
     return await _settings_changed('logs', **fixed)
 
 
@@ -2461,6 +2594,14 @@ async def api_ack_reuse(signals: dict = Depends(read_signals)):
     return updates('main', **fixed)
 
 
+@app.post("/api/ack-version")
+async def api_ack_version(signals: dict = Depends(read_signals)):
+    _, fixed = _sync(signals)
+    STATE.version_ack = True
+    STATE.log("Saving unlocked although the firmware version of this binary is unknown.")
+    return updates('main', **fixed)
+
+
 # -----------------------------------------------------------------------------
 # output
 # -----------------------------------------------------------------------------
@@ -2569,6 +2710,8 @@ def download_bin():
         return Response(status_code=404)
     if reuse_blocked():
         return Response("a loaded log was already used to tune this binary", status_code=409)
+    if version_blocked():
+        return Response("the firmware version of this binary is unknown", status_code=409)
     blob = STATE.tuner.write_binary(STATE.bin_data)
     remember_tune(blob)
     STATE.log(f"Tuned binary downloaded: {_bin_name()}")
@@ -2639,12 +2782,12 @@ def _run_pick_child(argv):
                 initialfile=name, defaultextension=os.path.splitext(name)[1],
                 filetypes=[("CSV report", "*.csv") if name.lower().endswith(".csv")
                            else ("Binary", "*.bin"), ("All files", "*.*")])
+            result = [target] if target else []
             if target:
-                import shutil
-                shutil.copyfile(src, target)
-                result = [target]
-            else:
-                result = []
+                try:
+                    shutil.copyfile(src, target)
+                except OSError as e:       # the server shows it, this process has no output
+                    result = {"error": f"{target}: {e.strerror or e}"}
         finally:
             root.destroy()
     else:
@@ -2662,29 +2805,10 @@ def _run_pick_child(argv):
 
 def _save_via_subprocess(src_path, default_name):
     """Open the native Save As dialog (child process); copies src to the chosen path.
-    Returns the chosen path or None on cancel."""
-    import subprocess
-    import tempfile
-    outfile = os.path.join(tempfile.gettempdir(), f"ve_save_{os.getpid()}_{int(time.time() * 1000)}.json")
-    if getattr(sys, "frozen", False):
-        cmd = [sys.executable, "--save", src_path, "--out", outfile,
-               "--name", default_name, "--dir", STATE.dirs.get("bin", "")]
-    else:
-        cmd = [sys.executable, os.path.abspath(__file__), "--save", src_path,
-               "--out", outfile, "--name", default_name,
-               "--dir", STATE.dirs.get("bin", "")]
-    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-    try:
-        subprocess.run(cmd, timeout=1800, creationflags=flags,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if os.path.exists(outfile):
-            with open(outfile, "r", encoding="utf-8") as f:
-                res = json.load(f)
-            os.remove(outfile)
-            return res[0] if res else None
-    except Exception as e:  # noqa: BLE001
-        STATE.log(f"!! Save dialog error: {type(e).__name__}: {e}")
-    return None
+    Returns the chosen path or None on cancel or failure."""
+    res = _dialog_process(["--save", src_path, "--name", default_name,
+                           "--dir", STATE.dirs.get("bin", "")])
+    return res[0] if res else None
 
 
 def main():

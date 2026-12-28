@@ -119,13 +119,16 @@ input[type=checkbox] { accent-color: var(--accent); margin: 0 3px 0 0; vertical-
 .seg:first-child { border-left: none; }
 .seg:hover { color: var(--text); background: #272e38; }
 .seg.active { background: var(--accent); color: #fff; font-weight: 600; }
+#mapunit .seg { padding-inline: 6px; }      /* four units have to fit */
 .chip {
   background: var(--panel2); border: 1px solid var(--border2); color: var(--text); border-radius: 11px; padding: 1px 10px;
   font-size: 12.5px; cursor: pointer; max-width: 230px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .chip:hover { border-color: var(--accent); }
-.frow { display: grid; grid-template-columns: 146px 1fr; align-items: center; gap: 8px; }
+.frow { display: grid; grid-template-columns: 146px minmax(0, 1fr); align-items: center; gap: 8px; }
 .pair { display: flex; align-items: center; gap: 6px; }
+.pair input[type=number] { flex: 0 1 72px; min-width: 0; padding-inline: 5px 1px; }
+.pair input ~ input, .pair input:has(~ input) { appearance: textfield; }      /* two fields: no room for spinners */
 .help {
   display: inline-grid; place-items: center; width: 15px; height: 15px; border-radius: 50%; vertical-align: 1px;
   background: var(--panel2); border: 1px solid var(--border2); color: var(--dim); font: 11px var(--sans); cursor: help;
@@ -324,7 +327,7 @@ progress { width: 240px; accent-color: var(--accent); }
 @media (max-width: 1250px) {
   .minis { grid-template-columns: repeat(3, 1fr); }
   main { grid-template-columns: 340px minmax(0, 1fr); }
-  .frow, .chan { grid-template-columns: 130px 1fr; }
+  .frow, .chan { grid-template-columns: 130px minmax(0, 1fr); }
 }
 @media (max-width: 900px) {
   html, body { height: auto; }

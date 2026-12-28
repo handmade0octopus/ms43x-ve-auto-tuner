@@ -1,5 +1,33 @@
 # Changelog
 
+## v0.3.2 (28 Dec 2026)
+
+Fixes from a detailed review by a user. **Check your last tune again if you** used your own XDF, tuned with a stoich AFR far below 14.7 (E85), or used smoothing.
+
+### Wrong corrections
+
+- **Own XDF:** equations written as `X/1024` or `X*0.001` were read as "no scale" and could write almost zero into the VE tables. They work now. A definition whose VE tables or axes use anything but a plain scale is refused. The built-in definitions were not affected.
+- **E85:** the window for plausible readings did not follow the stoich AFR. At 9.8 it rejected everything richer than lambda 1.02, so a correct map was made richer and full load was never tuned. The window is now entered in lambda and fits every fuel.
+- **Maximum change** also holds for cells that are already outside the range of the definition. Before, they were pulled into it in one step.
+- **Smoothing** considers how many samples a neighbour cell has. Before, a single stray sample could move a well covered cell.
+- **Active VE table** values outside 1 to 8 are left out and reported instead of being counted for VE 1 or VE 8.
+- **Manifold pressure:** mbar, hPa and psi are recognised, sensor voltage and setpoint columns are no longer picked, and pressures no engine can have are left out.
+- **Delay estimate** includes the fuel trims in "AFR × fuel trims" mode.
+
+### New warnings
+
+- Fuel trims were active in the logs, but the mode "Wideband AFR" ignores them.
+- The binary does not name a known MS43X version. Saving is locked until you confirm.
+
+### Other fixes
+
+- Logs with commas in the title line are read.
+- Windows: files of the same name no longer replace each other when dropped, and a failed "Save as" shows the reason.
+- Windows: an interrupted write can no longer destroy the record of logs already used. If that file is damaged anyway, you are told.
+- Hosted version: large uploads stay in memory on every setup, and uploads of unknown size are stopped at the limit.
+- "Revert all tables" no longer shows "close to target".
+- Own instance: the build scripts read `deploy/.env`, and `build.bat` checks that all packages are installed.
+
 ## v0.3.1 (26 Dec 2026)
 
 - **Changelog in the app:** click the version number at the bottom right.

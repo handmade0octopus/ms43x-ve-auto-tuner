@@ -27,7 +27,8 @@ This tool only makes sense together with the MS4x community's work:
 
 - **MS43X001 and MS43X002 built in**: both official definitions are included and
   the right one is selected from the version named in your binary (512K or 64K).
-  Your own XDF can be added to the same dropdown. The official stock binaries are
+  Your own XDF can be added to the same dropdown; its VE tables and axes
+  must use a plain scale such as `0.5*X` or `X/1024`. The official stock binaries are
   included too.
 - **Move a tune between MS43X001 and MS43X002**, in both directions: see
   [below](#updating-ms43x001-to-ms43x002).
@@ -47,7 +48,7 @@ This tool only makes sense together with the MS4x community's work:
   and compensation of the exhaust transport and sensor delay. The delay can be
   estimated from the logs. A bank with an implausible reading is left out
   instead of being averaged in.
-- **Filters**: RPM window, plausible-AFR window, warm-engine coolant threshold,
+- **Filters**: RPM window, plausible-lambda window (fits every fuel), warm-engine coolant threshold,
   fuel cut, transient slew limiter, plus **arbitrary value rules** — any logged
   column with an operator (`< ≤ > ≥ = ≠`) and threshold. A seeded default
   `accelerator pedal (%) > 1` keeps only samples with the throttle applied.
@@ -81,7 +82,7 @@ XDL import supports the Logeditor MS43X layout (TunerPro XDL v3 with 73-byte DAT
 ### From source
 
 ```sh
-pip install -r requirements.txt
+pip install -r requirements.txt pywebview
 python server.py            # app window; --browser or --no-ui also available
 ```
 
@@ -96,7 +97,7 @@ deploy\build-container.bat
 ```
 
 Either script builds the image and serves the web UI on
-`http://localhost:8080` (`--port` to change). The container keeps **no data on
+`http://localhost:8080` (another port: `build-container.sh 9000`). The container keeps **no data on
 disk at all** — every browser session lives in RAM only, so your ROM and logs
 never touch the server's filesystem. Point more browsers at the same server and
 each gets its own isolated session.
