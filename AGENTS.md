@@ -155,4 +155,6 @@ ROMs/logs. Every bug fix gets a test there. Further manual checks:
 - Releases: set `APP_VERSION` in server.py, add its section on top of `CHANGELOG.md` (shown in
   the app and used as the release notes; only the Markdown `changelog_frag()` knows), push the matching `v*` tag — the GitHub
   workflow tests, builds and smoke-tests the exe and attaches it to the release.
+  A release is finished once the hosted instance runs it as well: push `master`, wait for the tests, push the
+  tag, wait for the release workflow, then deploy (operator script and notes are private, not in the repo).
   `APP_VERSION` is also the cache buster of the static files behind the CDN. Keep release notes honest about what changed.

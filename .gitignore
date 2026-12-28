@@ -10,6 +10,7 @@ dist/
 
 # Local operator notes
 PRIVATE.md
+private/
 
 # Local runtime state
 state.json

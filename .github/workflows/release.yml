@@ -12,8 +12,8 @@ jobs:
   windows-exe:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
       - name: Install dependencies
@@ -54,7 +54,7 @@ jobs:
           open('notes.md', 'w', encoding='utf-8').write(body + '\n')
       - name: Attach to release
         if: github.ref_type == 'tag'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: dist/MS43XVEAutoTuner.exe
           body_path: notes.md
