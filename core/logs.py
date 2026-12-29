@@ -29,17 +29,20 @@ CHANNEL_PATTERNS = {
                   'wideband afr 2'],
     'afrtarget': ['air fuel ratio target', 'afr target', 'target afr', 'afr targ',
                   'lambda target', 'target lambda'],
+    # additive first: 'ltft 1' would also match 'LTFT 1 add'
+    'ltftadd1':  ['ltft additive bank 1', 'long term fuel trim additive bank 1', 'ltft 1 add', 'ltft1 add',
+                  'ltft bank 1 add'],
+    'ltftadd2':  ['ltft additive bank 2', 'long term fuel trim additive bank 2', 'ltft 2 add', 'ltft2 add',
+                  'ltft bank 2 add'],
     # 'stft bank 1' / 'ltft multiplicative bank 1' are the names of the MS4X ADX
     'stft1':     ['stft 1', 'stft1', 'stft bank 1', 'short term fuel trim bank 1'],
     'stft2':     ['stft 2', 'stft2', 'stft bank 2', 'short term fuel trim bank 2'],
-    'ltft1':     ['ltft 1', 'ltft1', 'ltft multiplicative bank 1',
+    'ltft1':     ['ltft 1', 'ltft1', 'ltft bank 1', 'ltft multiplicative bank 1',
                   'long term fuel trim multiplicative bank 1', 'long term fuel trim bank 1',
                   'long term fuel trim multiplicative', 'ltft multiplicative'],
-    'ltft2':     ['ltft 2', 'ltft2', 'ltft multiplicative bank 2',
+    'ltft2':     ['ltft 2', 'ltft2', 'ltft bank 2', 'ltft multiplicative bank 2',
                   'long term fuel trim multiplicative bank 2', 'long term fuel trim bank 2',
                   'ltft 2 multiplicative'],
-    'ltftadd1':  ['ltft additive bank 1', 'long term fuel trim additive bank 1'],
-    'ltftadd2':  ['ltft additive bank 2', 'long term fuel trim additive bank 2'],
     'inj':       ['injection time', 'fuel inj ms', 'fuel inj', 'injection time ms', 'inj time'],
     'inj2':      ['injection time bank 2'],
     'lambda1':   ['lambda control 1'],
@@ -71,6 +74,8 @@ CHANNEL_LABELS = {
 # 'AFR target' or 'AFR 2', bare 'time' would grab 'Injection Time Bank 1'.
 _EXACT_ONLY = {'afr', 'lambda', 'wideband', 'wideband afr', 'wideband lambda',
                'time', 'time s', 'time ms',
+               # without a bank number: must not pick the column of bank 2
+               'long term fuel trim multiplicative', 'ltft multiplicative',
                # status flags: 'LUT Full Load' is something else
                'lambda control 1', 'lambda control 2', 'full load', 'trailing throttle fuel cut',
                'engine warm up', 'catalyst heating', 'engine misfire'}

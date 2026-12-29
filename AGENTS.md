@@ -19,6 +19,7 @@ core/logs.py     CSV log parsing, channel auto-guessing, MAP scale guess
 core/firmware.py bundled MS43X versions, recognising a file, moving a tune between versions
 core/xdl.py      TunerPro XDL v3 decoder (Logeditor MS43X layout only)
 core/samples.py  per-log signal conditioning: time base, lambda, delay, bank merge
+core/trims.py    finds the steady closed-loop samples for "Fuel trims only"
 core/tuner.py    3D-histogram tuner: binning, correction modes, apply, write_binary
 core/robustio.py  retry-hardened file IO (Windows AV/indexer locks)
 CHANGELOG.md     release notes, also shown in the app
@@ -93,6 +94,11 @@ legacy/          superseded PyQt desktop version, kept for reference only
   (the wideband reads the mixture after the trims, so both parts count; the
   former "trim priority" ignored a remaining lean error); `trim` = `1+trim/100`
   only. `err` (E sums) intentionally stays the pure-AFR error.
+- `trim` mode: the `steady` switch only selects samples (`core/trims.py`) and adds the additive
+  adaptation; off = every sample. The limits `maxLean`, `leanMap` and `bankSplit` hold either way.
+- `trim_banks()` drops a bank whose STFT is not logged or never moves (one upstream sensor).
+  Never average such a bank in: its zeros halve the correction.
+- `STEADY_KEYS` channels are only used and shown with that switch on.
 - The plausible window is stored in LAMBDA (`lamMin`/`lamMax`) and multiplied by stoich; a fixed AFR
   window biases every fuel but gasoline.
 - `_eq_scale()` returns None for anything but a plain positive scale, and `load_xdf()` refuses such VE

@@ -1,12 +1,23 @@
 # Changelog
 
-## Unreleased
+## v0.3.3 (29 Dec 2026)
 
-- Fix: with the channel names of the MS4X ADX (MS43X002) STFT of both banks and LTFT of
-  bank 2 were not found, and trims-only mode silently used LTFT bank 1 alone.
-- Trims-only mode ("Stock lambda sensors") now takes steady closed-loop samples only,
-  uses both banks, includes the additive adaptation and limits how much it leans.
-- XDL: additive adaptation and status flags are decoded; CSV ON/OFF flags are read.
+Better tuning with the stock lambda sensors, based on a contribution by mikeskvlip. **Check your last tune again if you** used the fuel trims of a log made with the MS43X002 ADX, or "Fuel trims only" on an engine with one upstream lambda sensor.
+
+### Wrong corrections
+
+- **MS43X002 ADX:** only the long term trim of bank 1 was found, the other three trims were ignored without a message. This affected "Fuel trims only" and "AFR × fuel trims". More spellings of other loggers are recognised as well.
+- **One upstream sensor:** with "Fuel trims only" and both banks selected, the constant zero of the missing sensor halved the correction. Such a bank is left out now, and the result says so.
+
+### Fuel trims only
+
+- **Steady closed loop only** is a new switch, on by default. It uses a sample only when the ECU was really correcting: warm engine, closed loop, no fuel cut, enrichment or misfire, and a steady operating point. Switch it off to use every sample as before. It needs a timestamp and the coolant temperature.
+- **Removing fuel is limited**, because no wideband confirms the result: at most 5% per cell and pass, and nothing from 85 kPa on. Cells are left alone where the banks differ by more than 7%. All three values are settings, and they apply with the switch off as well.
+- The overview says when the limits held changes back instead of calling the result close to target.
+
+### Logs
+
+- XDL: the additive adaptation and the status flags are read. CSV: status columns with ON and OFF are read.
 
 ## v0.3.2 (28 Dec 2026)
 

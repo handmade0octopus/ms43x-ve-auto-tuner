@@ -12,7 +12,8 @@ Correction modes:
              AFR/target is the part that is still left; a neutral trim
              contributes a factor of 1)
   'trim'     corr = 1 + trim%/100                          (lambda disabled,
-             classic trim-based tuning; no AFR/target needed)
+             classic trim-based tuning; no AFR/target needed). core/trims.py
+             can restrict it to steady closed-loop samples ('trim_code').
 """
 import hashlib
 
@@ -31,13 +32,15 @@ TABLE_TOLERANCE = 0.05
 SMOOTH_FULL = 50.0
 
 
-# safety limits of the closed-loop (stock lambda sensors only) calibration
-HIGH_LOAD_KPA = 85.0     # cells from here up are never leaned
-TRIM_MAX_LEAN = 0.05     # most fuel removed from a cell per pass
+# Trims-only calibration: no wideband confirms the result, so it is limited further.
+# Defaults of the settings:
+MAX_LEAN = 5.0           # %, most fuel removed from a cell per pass
+LEAN_KPA = 85.0          # cells from here up are never leaned
+BANK_SPLIT = 7.0         # %, banks disagreeing more: the cell is left alone
+# fixed:
 BANK_TOLERANCE = 0.02    # normal difference between the banks
-MAX_BANK_SPLIT = 0.07    # banks disagreeing more: the cell is left alone
-MAX_SPREAD = 0.08        # samples disagreeing more: the cell is left alone
-MIN_CELL_S = 1.0         # seconds of data a cell needs
+MAX_SPREAD = 0.08        # steady samples disagreeing more: the cell is left alone
+MIN_CELL_S = 1.0         # seconds of steady data a cell needs
 
 
 class Tuner:
@@ -51,7 +54,7 @@ class Tuner:
         self.W = None             # (nt, r, c) effective sample weight  <- 3D histogram
         self.C = None             # weighted correction factor sums
         self.E = None             # weighted afr-error sums (no trim)
-        self.C1 = self.C2 = self.Csq = None   # closed loop: per bank sums
+        self.C1 = self.C2 = self.Csq = None   # trims only: per bank sums
         self.hit = None           # list[np.ndarray] cells apply() may change
         self.new = None           # list[np.ndarray] scaled new values
         self.new_raw = []
@@ -169,7 +172,7 @@ class Tuner:
             inj = samples['inj']
             with np.errstate(invalid='ignore'):
                 m2 = mask & ~(np.isfinite(inj) & (inj < params['inj_min']))
-            reasons['fuel cut'] = int((mask & ~m2).sum()); mask = m2
+            reasons['fuel cut'] = reasons.get('fuel cut', 0) + int((mask & ~m2).sum()); mask = m2
         ts = samples.get('time')            # seconds
         if params.get('use_transient') and ts is not None:
             lid = samples.get('log_id')
@@ -209,7 +212,7 @@ class Tuner:
         self.W = np.zeros((nt, len(m), len(r)))
         self.C = np.zeros_like(self.W)
         self.E = np.zeros_like(self.W)
-        self.C1 = self.C2 = self.Csq = None      # per bank, closed loop only
+        self.C1 = self.C2 = self.Csq = None      # per bank, trims only
         self.hit = None
 
         rpm = samples['rpm']; mp = samples['mapkpa']; avt = samples['avt']
@@ -222,6 +225,7 @@ class Tuner:
             'used': int(mask.sum()),
             'reasons': reasons,
             'corr_mode': mode,
+            'steady': mode == 'trim' and samples.get('trim_code') is not None,
         }
         if not mask.any():
             return
@@ -342,8 +346,9 @@ class Tuner:
         maxd = params['max_change'] / 100.0
         mins = params['min_samples']
         factors = self.factors(params.get('smoothing', 0))
-        closed = self.stats.get('corr_mode') == 'trim' and self.C1 is not None
-        if closed and self.stats.get('dt'):
+        trims = self.stats.get('corr_mode') == 'trim' and self.C1 is not None
+        steady = trims and self.stats.get('steady')
+        if steady and self.stats.get('dt'):
             # the controller oscillates: average over enough time, not rows
             mins = max(mins, MIN_CELL_S / self.stats['dt'])
         self.hit = []
@@ -358,20 +363,24 @@ class Tuner:
             f = factors[t]
             split = noisy = np.zeros_like(hit)
             floor = np.full(f.shape, 1.0 - maxd)
-            if closed:
+            high = np.zeros_like(hit)           # rows that must not get leaner
+            if trims:
                 w = np.maximum(self.W[t], 1e-9)
                 b1, b2 = self.C1[t] / w, self.C2[t] / w
                 spread = np.sqrt(np.maximum(self.Csq[t] / w - (self.C[t] / w) ** 2, 0.0))
-                split = hit & (np.abs(b1 - b2) > MAX_BANK_SPLIT)
-                noisy = hit & ~split & (spread > MAX_SPREAD)
+                split = hit & (np.abs(b1 - b2) > params.get('bank_split', BANK_SPLIT) / 100.0 + 1e-9)
+                if steady:
+                    noisy = hit & ~split & (spread > MAX_SPREAD)
                 hit = hit & ~split & ~noisy
                 # banks really apart: remove only what the one needing more fuel can spare
                 apart = np.abs(b1 - b2) > BANK_TOLERANCE
                 f = np.where(apart & (f < 1.0), np.maximum(f, np.minimum(1.0, np.maximum(b1, b2))), f)
-                floor[:] = 1.0 - min(maxd, TRIM_MAX_LEAN)
-                floor[self.map_ax >= HIGH_LOAD_KPA] = 1.0
+                floor[:] = 1.0 - min(maxd, params.get('max_lean', MAX_LEAN) / 100.0)
+                high[self.map_ax >= params.get('lean_kpa', LEAN_KPA) - 1e-6] = True
+                floor[high] = 1.0
             self.hit.append(hit)
-            adj = np.minimum(np.maximum(1.0 + strength * (f - 1.0), floor), 1.0 + maxd)
+            wanted = 1.0 + strength * (f - 1.0)
+            adj = np.minimum(np.maximum(wanted, floor), 1.0 + maxd)
             lo, hi = self.raw_bounds(td)
             # clamp the rounded raw result too, so the written delta never
             # exceeds max_change even after 1/1024 quantisation
@@ -385,6 +394,8 @@ class Tuner:
             newraw = np.where(hit, np.clip(np.rint(raw * adj), rlo, rhi), raw).astype(np.int64)
             self.new_raw.append(newraw)
             self.new.append(newraw * td.scale)
+            # half a raw step is rounding, more was held back by one of the limits
+            limited = hit & (np.abs(raw * wanted - newraw) > 0.5 + 1e-6)
             d = np.where(hit & (raw > 0), (newraw / np.maximum(raw, 1)) - 1.0, 0.0)
             hh = self.W[t] > 0
             self.table_stats.append({
@@ -392,6 +403,8 @@ class Tuner:
                 'tuned': int(hit.sum()),
                 'split': int(split.sum()),
                 'noisy': int(noisy.sum()),
+                'limited': int(limited.sum()),
+                'held': int((limited & high & (wanted < 1.0)).sum()),
                 'samples': float(self.W[t][hh].sum()) if hh.any() else 0.0,
                 'fac_mean': float(f[hh].mean()) if hh.any() else 1.0,
                 'dmin': float(d.min()) if hit.any() else 0.0,
@@ -404,7 +417,7 @@ class Tuner:
         self.new = [o.copy() for o in self.orig]
         self.reverted = True
         for ts in self.table_stats:
-            ts.update(tuned=0, dmin=0.0, dmax=0.0)
+            ts.update(tuned=0, limited=0, held=0, dmin=0.0, dmax=0.0)
 
     def ve_hash(self, bindata):
         """Fingerprint of the VE tables only (other edits do not matter)."""

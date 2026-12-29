@@ -11,18 +11,22 @@ Created by **[sorek.uk](https://sorek.uk)** · hosted instance:
 
 ## Stock lambda sensors (closed loop, no wideband)
 
-The correction is STFT + LTFT (plus the additive adaptation) of both banks. A sample
-counts only when the loop is closed on both banks (flags and a moving STFT), the engine
-is warm (75 °C), there is no fuel cut, full load, enrichment or misfire, the loop has been
-undisturbed for 2 s and RPM, MAP and VE table have been steady for 1.5 s.
+Choose *Fuel trims only*. With **steady closed loop only** switched on (the default) the
+correction is STFT + LTFT plus the additive adaptation, and a sample counts only when the
+loop is closed (flags and a moving STFT), the engine is warm (75 °C), there is no fuel cut,
+full load, enrichment or misfire, the loop has been undisturbed for 2 s and RPM, MAP and VE
+table have been steady for 1.5 s. Switched off, every sample that passes the filters counts.
 
-Per pass at most 5 % fuel is removed from a cell, nothing is removed at 85 kPa and above,
-and a cell is left alone when the banks differ by more than 7 %. Full load is **not**
-calibrated. Reset the fuel adaptations after flashing.
+Both banks are used. A bank whose STFT is not logged or never moves, as on an engine with
+one upstream sensor, is left out; a bank can also be chosen by hand.
 
-Log: RPM, MAP, active VE table, STFT and LTFT (multiplicative) of both banks, coolant
-temperature and time are required; additive adaptation, injection time, Lambda Control
-1/2, Full Load, fuel cut, warm-up, catalyst heating and misfire flags are recommended.
+By default at most 5 % fuel is removed from a cell per pass, nothing is removed at 85 kPa
+and above, and a cell is left alone when the banks differ by more than 7 %. All three are
+settings. Full load is **not** calibrated. Reset the fuel adaptations after flashing.
+
+Log: RPM, MAP, active VE table, STFT and LTFT (multiplicative), coolant temperature and
+time are required; additive adaptation, injection time, Lambda Control 1/2, Full Load, fuel
+cut, warm-up, catalyst heating and misfire flags are recommended.
 
 ## The community behind it
 
