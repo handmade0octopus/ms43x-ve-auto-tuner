@@ -19,6 +19,7 @@ import hashlib
 import numpy as np
 
 from .samples import slew
+from .trims import REASONS
 
 # Absolute manifold pressure of a running engine. Wider than any real log: it is there
 # to catch a wrong unit or a voltage channel (100 kPa read as mbar is 10), not to judge
@@ -28,6 +29,15 @@ MAP_KPA = (10.5, 450.0)
 TABLE_TOLERANCE = 0.05
 # A neighbour cell counts fully in the smoothing from this many samples on.
 SMOOTH_FULL = 50.0
+
+
+# safety limits of the closed-loop (stock lambda sensors only) calibration
+HIGH_LOAD_KPA = 85.0     # cells from here up are never leaned
+TRIM_MAX_LEAN = 0.05     # most fuel removed from a cell per pass
+BANK_TOLERANCE = 0.02    # normal difference between the banks
+MAX_BANK_SPLIT = 0.07    # banks disagreeing more: the cell is left alone
+MAX_SPREAD = 0.08        # samples disagreeing more: the cell is left alone
+MIN_CELL_S = 1.0         # seconds of data a cell needs
 
 
 class Tuner:
@@ -41,6 +51,8 @@ class Tuner:
         self.W = None             # (nt, r, c) effective sample weight  <- 3D histogram
         self.C = None             # weighted correction factor sums
         self.E = None             # weighted afr-error sums (no trim)
+        self.C1 = self.C2 = self.Csq = None   # closed loop: per bank sums
+        self.hit = None           # list[np.ndarray] cells apply() may change
         self.new = None           # list[np.ndarray] scaled new values
         self.new_raw = []
         self.stats = {}
@@ -119,6 +131,11 @@ class Tuner:
             st = params.get('stoich') or 14.7
             m2 = mask & (tgt >= 0.61 * st) & (tgt <= 1.23 * st)
             reasons['target implausible'] = int((mask & ~m2).sum()); mask = m2
+        code = samples.get('trim_code')
+        if params.get('corr_mode') == 'trim' and code is not None:
+            for k in range(1, len(REASONS)):
+                m2 = mask & (code != k)
+                reasons[REASONS[k]] = int((mask & ~m2).sum()); mask = m2
         for rule in params.get('rules', []):
             vals = rule.get('vals')
             if vals is None or len(vals) != len(rpm):
@@ -192,6 +209,8 @@ class Tuner:
         self.W = np.zeros((nt, len(m), len(r)))
         self.C = np.zeros_like(self.W)
         self.E = np.zeros_like(self.W)
+        self.C1 = self.C2 = self.Csq = None      # per bank, closed loop only
+        self.hit = None
 
         rpm = samples['rpm']; mp = samples['mapkpa']; avt = samples['avt']
         afr = samples.get('afr'); tgt = samples.get('target')
@@ -220,6 +239,15 @@ class Tuner:
         y = np.clip(mp[mask], m[0], m[-1])
 
         corr, err = self.correction(samples, mask, mode)
+        banks = None
+        if mode == 'trim' and samples.get('trim1') is not None:
+            banks = [1.0 + samples[k][mask] / 100.0 for k in ('trim1', 'trim2')]
+            self.C1, self.C2, self.Csq = (np.zeros_like(self.W) for _ in range(3))
+            ts = samples.get('time')
+            step = np.diff(ts) if ts is not None else np.zeros(0)
+            step = step[(step > 0) & (step < 2.0)]
+            self.stats['dt'] = float(np.median(step)) if step.size else 0.0
+            self.stats['bank_means'] = [float(100.0 * (b.mean() - 1.0)) for b in banks]
 
         jx = np.clip(np.searchsorted(r, x, side='right') - 1, 0, len(r) - 2)
         fx = (x - r[jx]) / (r[np.minimum(jx + 1, len(r) - 1)] - r[jx])
@@ -238,6 +266,10 @@ class Tuner:
                     np.add.at(self.W, (tt, jr, jc), w)
                     np.add.at(self.C, (tt, jr, jc), w * corr)
                     np.add.at(self.E, (tt, jr, jc), w * err)
+                    if banks is not None:
+                        np.add.at(self.C1, (tt, jr, jc), w * banks[0])
+                        np.add.at(self.C2, (tt, jr, jc), w * banks[1])
+                        np.add.at(self.Csq, (tt, jr, jc), w * corr * corr)
 
         # keep the histogram binning for per-parameter cell views
         self.stored = {
@@ -310,6 +342,11 @@ class Tuner:
         maxd = params['max_change'] / 100.0
         mins = params['min_samples']
         factors = self.factors(params.get('smoothing', 0))
+        closed = self.stats.get('corr_mode') == 'trim' and self.C1 is not None
+        if closed and self.stats.get('dt'):
+            # the controller oscillates: average over enough time, not rows
+            mins = max(mins, MIN_CELL_S / self.stats['dt'])
+        self.hit = []
         self.new = []
         self.new_raw = []
         self.table_stats = []
@@ -319,11 +356,26 @@ class Tuner:
             raw = self.orig_raw[t]
             hit = self.W[t] >= mins
             f = factors[t]
-            adj = np.clip(1.0 + strength * (f - 1.0), 1.0 - maxd, 1.0 + maxd)
+            split = noisy = np.zeros_like(hit)
+            floor = np.full(f.shape, 1.0 - maxd)
+            if closed:
+                w = np.maximum(self.W[t], 1e-9)
+                b1, b2 = self.C1[t] / w, self.C2[t] / w
+                spread = np.sqrt(np.maximum(self.Csq[t] / w - (self.C[t] / w) ** 2, 0.0))
+                split = hit & (np.abs(b1 - b2) > MAX_BANK_SPLIT)
+                noisy = hit & ~split & (spread > MAX_SPREAD)
+                hit = hit & ~split & ~noisy
+                # banks really apart: remove only what the one needing more fuel can spare
+                apart = np.abs(b1 - b2) > BANK_TOLERANCE
+                f = np.where(apart & (f < 1.0), np.maximum(f, np.minimum(1.0, np.maximum(b1, b2))), f)
+                floor[:] = 1.0 - min(maxd, TRIM_MAX_LEAN)
+                floor[self.map_ax >= HIGH_LOAD_KPA] = 1.0
+            self.hit.append(hit)
+            adj = np.minimum(np.maximum(1.0 + strength * (f - 1.0), floor), 1.0 + maxd)
             lo, hi = self.raw_bounds(td)
             # clamp the rounded raw result too, so the written delta never
             # exceeds max_change even after 1/1024 quantisation
-            rlo = np.ceil(raw * (1.0 - maxd) - 1e-9).astype(np.int64)
+            rlo = np.ceil(raw * floor - 1e-9).astype(np.int64)
             rhi = np.floor(raw * (1.0 + maxd) + 1e-9).astype(np.int64)
             # The range of the definition limits the result, but never forces a
             # value: a cell already outside it may stay or move back towards it.
@@ -338,6 +390,8 @@ class Tuner:
             self.table_stats.append({
                 'hit': int(hh.sum()),
                 'tuned': int(hit.sum()),
+                'split': int(split.sum()),
+                'noisy': int(noisy.sum()),
                 'samples': float(self.W[t][hh].sum()) if hh.any() else 0.0,
                 'fac_mean': float(f[hh].mean()) if hh.any() else 1.0,
                 'dmin': float(d.min()) if hit.any() else 0.0,

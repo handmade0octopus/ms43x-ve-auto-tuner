@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Fix: with the channel names of the MS4X ADX (MS43X002) STFT of both banks and LTFT of
+  bank 2 were not found, and trims-only mode silently used LTFT bank 1 alone.
+- Trims-only mode ("Stock lambda sensors") now takes steady closed-loop samples only,
+  uses both banks, includes the additive adaptation and limits how much it leans.
+- XDL: additive adaptation and status flags are decoded; CSV ON/OFF flags are read.
+
 ## v0.3.2 (28 Dec 2026)
 
 Fixes from a detailed review by a user. **Check your last tune again if you** used your own XDF, tuned with a stoich AFR far below 14.7 (E85), or used smoothing.
