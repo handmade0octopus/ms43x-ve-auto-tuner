@@ -203,3 +203,23 @@ def test_stock_binaries(browser):
         browser.post(f'/api/stock/{i}')
         assert browser.state.builtin == s[0] and browser.state.bin_path == s[3]
     assert browser.http.get('/api/download/stock/99').status_code == 404
+
+
+@pytest.mark.parametrize('version', [b'43X003', b'430069'])
+def test_unknown_version_needs_a_confirmation_to_save(browser, version):
+    data = bytearray(fw.stock_binary('Siemens_MS43_MS43X002_M54B30.bin'))
+    at = fw.CAL + fw.VERSION_AT
+    known = bytes(data)
+    data[at:at + 6] = version
+    browser.upload(('odd.bin', bytes(data)), ('l.csv', make_log(afr_1=16, afr_2=16)))
+    text = browser.analyze()
+    assert 'Unlock saving anyway' in text and '"canSave":false' in text.replace(' ', '')
+    assert browser.http.get('/api/download/bin').status_code == 409
+    assert '"canSave":true' in browser.post('/api/ack-version').replace(' ', '')
+    assert browser.http.get('/api/download/bin').status_code == 200
+    browser.upload(('odd2.bin', bytes(data)))                # another file, another decision
+    browser.analyze()
+    assert browser.http.get('/api/download/bin').status_code == 409
+    browser.upload(('known.bin', known))
+    assert 'Unlock saving anyway' not in browser.analyze()
+    assert browser.http.get('/api/download/bin').status_code == 200

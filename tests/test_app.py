@@ -51,7 +51,7 @@ def test_lambda_logs(browser, target_in_lambda):
 
 def test_ethanol_stoich_is_accepted(browser):
     log = make_log(afr_1=0.9, afr_2=0.9, afr_target=0.85, header=dict(LAMBDA, **{'afr target (AFR)': 'lambda target'}))
-    browser.load(log).analyze(stoich=9.8, afrMin=6)
+    browser.load(log).analyze(stoich=9.8)
     assert browser.state.params['stoich'] == 9.8
     assert browser.state.tuner.stats['used'] == 400
 
@@ -101,6 +101,95 @@ def test_no_samples_left_is_reported_and_not_saveable(browser):
     assert 'no data' in browser.post('/api/paramview', paramSel='afr') or browser.state.tuner.stored is None
 
 
+def test_plausible_window_follows_the_fuel(browser):
+    noise = np.random.default_rng(0).normal(0, .03, 4000)
+    header = dict(LAMBDA, **{'afr target (AFR)': 'lambda target'})
+    for lam in (1.0, 0.8):
+        for stoich in (14.7, 9.8):
+            b = Browser().load(make_log(4000, afr_1=lam + noise, afr_2=lam + noise, afr_target=lam, header=header))
+            b.analyze(stoich=stoich)
+            assert b.state.tuner.stats['used'] == 4000
+            assert b.factor() == pytest.approx(1, abs=.003)
+
+
+@pytest.mark.parametrize('value, used', [(90, 0), (0, 0), (9, 0), (0.5, 0), (8, 400), (1, 400), (8.004, 400)])
+def test_active_table_outside_the_family_is_rejected(browser, value, used):
+    text = browser.load(make_log(active_ve_table=value)).analyze()
+    assert browser.state.tuner.stats['used'] == used
+    assert ('is not between 1 and 8' in text) == (used == 0)
+
+
+@pytest.mark.parametrize('unit, factor', [('mbar', 10), ('hPa', 10), ('psi', 0.1450377), ('bar', 0.01), ('kPa', 1)])
+def test_pressure_units(browser, unit, factor):
+    log = make_log(map=np.where(np.arange(400) % 2, 40, 70) * factor, header={'map (kPa)': f'map ({unit})'})
+    browser.load(log).analyze()
+    assert np.flatnonzero(browser.state.tuner.W[3].sum(axis=1) > 1).tolist() == [2, 5]
+
+
+def test_wrong_pressure_unit_is_reported_and_not_saveable(browser):
+    browser.load(make_log(afr_1=16, afr_2=16)).analyze()
+    for unit in ('bar', 'mbar'):
+        text = browser.post(f'/api/mapunit/{unit}')
+        assert 'manifold pressure outside' in text and '"canSave":false' in text.replace(' ', '')
+    assert '"canSave":true' in browser.post('/api/mapunit/kpa').replace(' ', '')
+
+
+def test_active_trims_are_mentioned_in_wideband_mode(browser):
+    swing = np.where(np.arange(400) % 2, 5, -5)
+    assert 'fuel trims were active' not in browser.load(make_log(stft_1=swing, stft_2=swing)).analyze()
+    other = Browser().load(make_log(stft_1=6, stft_2=6, ltft_1=6, ltft_2=6))
+    assert 'fuel trims were active in these logs (12.0%' in other.analyze()
+    assert 'fuel trims were active' not in other.post('/api/corrmode/afr+trim')
+    assert other.factor() == pytest.approx(1.12)
+
+
+def test_delay_estimate_uses_the_trims_in_trim_mode(browser):
+    n = 6000
+    trim = np.repeat(np.random.default_rng(2).uniform(-6, 6, n // 20), 20)
+    late = 14.7 / (1 + np.concatenate([np.zeros(4), trim[:-4]]) / 100)      # 200 ms later
+    browser.load(make_log(n, afr_1=late, afr_2=late, stft_1=trim, stft_2=trim))
+    browser.post('/api/corrmode/afr+trim')
+    browser.post('/api/delay/estimate')
+    assert abs(browser.state.params['afrDelay'] - 200) <= 25
+
+
+# ---- tuning limits -------------------------------------------------------
+@pytest.mark.parametrize('equation', ['X/1024', 'X*0.0009765625', '(X)/1024', 'x / 1024.0'])
+def test_own_definition_may_write_the_scale_in_any_form(browser, equation):
+    xdf = make_xdf().replace(b'0.0009765625 * X', equation.encode())
+    browser.upload(('d.xdf', xdf), ('r.bin', make_bin()), ('l.csv', make_log(afr_1=16.17, afr_2=16.17)))
+    browser.analyze()
+    assert browser.state.tuner.new_raw[3][3, 3] == round(819 * 1.1)
+
+
+@pytest.mark.parametrize('old', [b'0.0009765625 * X', b'"1 * X"'])       # VE tables, axes
+def test_definition_with_another_equation_is_refused(browser, old):
+    browser.upload(('d.xdf', make_xdf().replace(old, old.replace(b'X', b'X + 3'))))
+    assert browser.state.builtin and 'is not a plain scale' in browser.state.messages[-1]
+
+
+@pytest.mark.parametrize('limits, afr, raw', [
+    (b'<max>0.5</max>', 16.17, 819), (b'<max>0.5</max>', 13.23, 737), (b'<max>0.5</max>', 7.5, 697),
+    (b'<min>1</min>', 13.23, 819), (b'<min>1</min>', 16.17, 901), (b'<max>0.82</max>', 16.17, 839)])
+def test_max_change_holds_outside_the_range_of_the_definition(browser, limits, afr, raw):
+    xdf = make_xdf().replace(b'<min>0</min><max>2</max>', limits)
+    browser.upload(('d.xdf', xdf), ('r.bin', make_bin()), ('l.csv', make_log(afr_1=afr, afr_2=afr)))
+    browser.analyze(lamMin=0.3)
+    assert browser.state.tuner.new_raw[3][3, 3] == raw
+
+
+def test_smoothing_trusts_a_neighbour_by_its_samples(browser):
+    def tune(n_neighbour):
+        n = 1000 + n_neighbour
+        lean = np.arange(n) >= 1000
+        afr = np.where(lean, 16.17, 14.7)
+        b = Browser().load(make_log(n, map=np.where(lean, 60, 50), afr_1=afr, afr_2=afr))
+        b.analyze(smoothing=50)
+        return b.state.tuner.new_raw[3][3, 3]
+    assert abs(tune(1) - 819) <= 1
+    assert tune(500) == round(819 * (1 + .1 / 3 / 2))         # enough samples: full weight
+
+
 # ---- output --------------------------------------------------------------
 def test_only_ve_bytes_change(browser):
     rom = make_bin()
@@ -142,6 +231,13 @@ def test_log_older_than_binary_is_mentioned(browser):
     browser.upload(('def.xdf', make_xdf()), ('rom.bin', make_bin()), ('l.csv', make_log(afr_1=15)),
                    mtimes={'rom.bin': 2e12, 'l.csv': 1.9e12})
     assert 'is older than the binary' in browser.analyze()
+
+
+def test_revert_is_not_called_close_to_target(browser):
+    browser.load(make_log(afr_1=16, afr_2=16)).analyze()
+    text = browser.post('/api/revert')
+    assert 'original tables restored' in text and 'close to target' not in text
+    assert 'original tables restored' not in browser.analyze()
 
 
 # ---- state ---------------------------------------------------------------
@@ -202,6 +298,26 @@ def test_upload_order_and_duplicates(browser):
     log = make_log()
     browser.upload(('a.csv', log), ('b.csv', log), ('a.csv', make_log(200)))
     assert [lg.rows for lg in browser.state.logs] == [400, 200]
+
+
+def test_modification_times_follow_the_order_of_the_files(browser):
+    browser.upload(('a.csv', make_log()), ('a.csv', make_log(200)), mtimes=[1e12, 2e12])
+    assert [lg.mtime for lg in browser.state.logs] == [1e9, 2e9]
+
+
+def test_uploads_stay_in_memory_and_stop_at_the_limit(browser, monkeypatch):
+    import tempfile
+    spilled = []
+    monkeypatch.setattr(tempfile.SpooledTemporaryFile, 'rollover', lambda self: spilled.append(1))
+    browser.upload(('big.csv', make_log(40000)))
+    assert browser.state.logs[0].rows == 40000 and not spilled
+
+    monkeypatch.setattr(server, 'MAX_UPLOAD', server.MB)
+    body = (b'--B\r\nContent-Disposition: form-data; name="files"; filename="a.csv"\r\n\r\n'
+            + b'x' * 3 * server.MB + b'\r\n--B--\r\n')
+    r = browser.http.post('/api/upload', content=iter([body]),       # an iterator has no known length
+                          headers={'Content-Type': 'multipart/form-data; boundary=B'})
+    assert 'content-length' not in r.request.headers and r.status_code == 413
 
 
 def test_wrong_files_leave_the_state_usable(browser):

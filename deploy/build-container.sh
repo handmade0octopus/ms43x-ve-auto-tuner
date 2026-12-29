@@ -4,13 +4,16 @@
 set -e
 cd "$(dirname "$0")/.."
 PORT="${1:-8080}"
+# optional settings such as VE_PUBLIC_URL, the same file Docker Compose reads
+ENV_FILE=""
+[ -f deploy/.env ] && ENV_FILE="--env-file deploy/.env"
 
 docker build -f deploy/Dockerfile -t ms43x-ve-auto-tuner .
 
 docker rm -f ms43x-ve-auto-tuner 2>/dev/null || true
 docker run -d --name ms43x-ve-auto-tuner \
   -p "127.0.0.1:${PORT}:8000" \
-  --read-only --tmpfs /tmp \
+  --read-only --tmpfs /tmp ${ENV_FILE} \
   --restart unless-stopped \
   ms43x-ve-auto-tuner
 

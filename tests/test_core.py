@@ -1,9 +1,10 @@
 import numpy as np
 import pytest
 
-from core.logs import LogFile, find_column, guess_channels
+from core.logs import LogFile, find_column, guess_channels, guess_map_scale
+from core.robustio import write_bytes_robust
 from core.samples import combine_banks, looks_like_lambda, shift_earlier, slew, time_to_seconds
-from core.xdf import find_ve_family, parse_xdf_data
+from core.xdf import _eq_scale, find_ve_family, parse_xdf_data
 
 from conftest import TABLES, VE_AT, make_xdf
 
@@ -68,6 +69,58 @@ def test_csv_dialects(text, value):
     lg = LogFile(None, name='x.csv', data=text.encode())
     assert lg.error is None
     np.testing.assert_allclose(lg.col(0), value)
+
+
+TITLE = 'TunerPro log recorded on Sunday, December 27, 2026\n'
+
+
+@pytest.mark.parametrize('text', [
+    TITLE + 'Time,RPM,MAP,VE,AFR\n1.5,2,3,4,5\n2.5,2,3,4,5\n',
+    TITLE + 'Time;RPM;MAP;VE;AFR\n1,5;2;3;4;5\n2,5;2;3;4;5\n',
+    TITLE + 'Time;RPM;MAP;VE;AFR\ns;1/min;kPa;-;AFR\n1,5;2,5;3,5;4,5;5,5\n2,5;2;3;4;5\n',
+    TITLE + 'Time\tRPM\tMAP\tVE\tAFR\n1.5\t2\t3\t4\t5\n2.5\t2\t3\t4\t5\n',
+    TITLE + '\nECU: MS43, car: x\nTime,RPM,MAP,VE,AFR\n1.5,2,3,4,5\n2.5,2,3,4,5\n',
+    'Time,RPM,MAP,VE,AFR,note\n1.5,2,3,4,5,a;b\n2.5,2,3,4,5,c;d\n',
+    'Time,RPM,MAP,VE,AFR,note\n1.5,2,3,4,5,6;7\n2.5,2,3,4,5,8;9\n',
+])
+def test_title_line_is_not_the_header(text):
+    lg = LogFile(None, name='x.csv', data=text.encode())
+    assert lg.error is None and lg.header[:5] == ['Time', 'RPM', 'MAP', 'VE', 'AFR']
+    np.testing.assert_allclose(lg.col(0), [1.5, 2.5])
+
+
+def test_pressure_channel_and_unit():
+    header = ['RPM', 'MAP Sensor Voltage (V)', 'MAP setpoint (kPa)', 'Manifold Pressure (kPa)']
+    assert guess_channels(header)['map'] == 3
+    assert 'map' not in guess_channels(header[:3])
+    for name, scale in (('MAP (kPa)', 1), ('MAP [mbar]', .1), ('map hPa', .1), ('MAP (bar)', 100), ('MAPkPa', 1)):
+        assert guess_map_scale([name], 0) == scale
+    assert guess_map_scale(['MAP (psi)'], 0) == pytest.approx(6.894757)
+    assert guess_map_scale(['MAP'], 0, ['mbar']) == .1
+    for top, scale in ((1.0, 100), (2.4, 100), (100, 1), (250, 1), (1000, .1)):     # no unit named
+        assert guess_map_scale(['MAP'], 0, values=np.linspace(.2, 1, 50) * top) == scale
+
+
+@pytest.mark.parametrize('equation, scale', [
+    ('X', 1), ('', 1), (None, 1), ('0.5*X', .5), ('X * 0.5', .5), ('X/2', .5), ('(X)/2', .5), ('5E-1*x', .5),
+    ('1*X/2', .5), ('X/2+0', .5), ('007*X', 7), ('X+1', None), ('0.5*X-48', None), ('10/X', None), ('X*X', None),
+    ('-1*X', None), ('0*X', None), ('X/0', None), ('X*Y', None), ('X**2', None), ('0,5*X', None),
+    ('__import__("os")', None), ('(' * 300 + 'X', None), ('1e999*X', None)])
+def test_equation_is_a_plain_scale_or_refused(equation, scale):
+    assert _eq_scale(equation) == (scale if scale is None else pytest.approx(scale))
+
+
+def test_interrupted_write_keeps_the_old_file(tmp_path, monkeypatch):
+    f = tmp_path / 'state.json'
+    write_bytes_robust(str(f), b'old')
+
+    def fail(*_):
+        raise OSError('power cut')
+    with monkeypatch.context() as m:
+        m.setattr('core.robustio.os.replace', fail)
+        with pytest.raises(OSError):
+            write_bytes_robust(str(f), b'new')
+    assert f.read_bytes() == b'old' and [p.name for p in tmp_path.iterdir()] == ['state.json']
 
 
 def test_xdf_base_offset_subtract_is_a_flag():
