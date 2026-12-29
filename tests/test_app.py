@@ -19,8 +19,7 @@ def test_trims_multiply_the_wideband_error(browser):
     assert browser.factor() == pytest.approx(14.5 / 12.9 * 1.04, abs=1e-6)
     browser.post('/api/corrmode/afr')
     assert browser.factor() == pytest.approx(14.5 / 12.9, abs=1e-6)
-    browser.post('/api/corrmode/trim')
-    assert browser.factor() == pytest.approx(1.04, abs=1e-6)
+    # the stock-sensor mode is stricter about its samples: see test_trims.py
 
 
 def test_neutral_xdl_trim_keeps_the_afr_error(browser):

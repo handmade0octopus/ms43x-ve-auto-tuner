@@ -31,6 +31,19 @@ _CHANNELS = (
     ('Intake Air Temperature (°C)', 0x0A, 'u1', None, 0.747058824, -48.0),
     ('Accelerator Pedal Position (%PVS)', 0x2A, 'u1', None, 0.46875008, 0.0),
     ('Throttle Body Position (%TPS)', 0x2B, 'u1', None, 0.46875008, 0.0),
+    ('LTFT Additive Bank 1 (ms)', 0x22, '<u2', None, 0.004, -131.072),
+    ('LTFT Additive Bank 2 (ms)', 0x24, '<u2', None, 0.004, -131.072),
+)
+
+# Status bits of the MS4X ADX: (column name, packet offset, bits that must be set).
+_FLAGS = (
+    ('Full Load', 0x00, 0x06),
+    ('Trailing Throttle Fuel Cut', 0x00, 0x10),
+    ('Engine Warm Up', 0x01, 0x04),
+    ('Catalyst Heating', 0x01, 0x08),
+    ('Lambda Control 1', 0x02, 0x04),
+    ('Lambda Control 2', 0x02, 0x08),
+    ('Engine Misfire', 0x02, 0x10),
 )
 
 
@@ -78,4 +91,8 @@ def parse_xdl(raw):
             values = values & mask
         header.append(name)
         columns[index] = values.astype(np.float64) * scale + bias
+    for name, offset, bits in _FLAGS:
+        values = field(_FRAME_HEADER_SIZE + offset, 'u1')
+        columns[len(header)] = ((values & bits) == bits).astype(np.float64)
+        header.append(name)
     return header, columns

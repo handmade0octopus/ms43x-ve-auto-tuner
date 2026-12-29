@@ -42,6 +42,7 @@ from core import (parse_xdf_data, find_ve_family, resolve_axis, LogFile,
                   guess_channels, guess_map_scale, find_column, Tuner,
                   read_bytes_robust, write_bytes_robust, CHANNEL_LABELS, MAP_UNITS,
                   firmware, unsupported_equation)
+from core import trims as lambda_trims
 from core.logs import _norm
 from core.samples import (combine_banks, in_cell_scatter, looks_like_lambda,
                           shift_earlier, time_to_seconds)
@@ -108,7 +109,10 @@ PARAM_LIMITS = {
 }
 
 CHANNEL_KEYS = ['rpm', 'map', 'vetable', 'afrtarget', 'afr1', 'afr2',
-                'stft1', 'stft2', 'ltft1', 'ltft2', 'inj', 'clt', 'time']
+                'stft1', 'stft2', 'ltft1', 'ltft2', 'inj', 'clt', 'time',
+                # only used by the closed-loop (stock lambda sensors) calibration
+                'ltftadd1', 'ltftadd2', 'inj2', 'lambda1', 'lambda2', 'fullload',
+                'fuelcut', 'warmup', 'catheat', 'misfire']
 
 # Web deployment mode (--web / VE_WEB=1): no native dialogs or app window;
 # files come in through browser uploads / drag & drop and results are
@@ -709,8 +713,8 @@ def missing_channels():
             out.append(CHANNEL_LABELS['afrtarget'].rstrip(' *'))
         if ch.get('afr1') is None and ch.get('afr2') is None:
             out.append('Wideband AFR (either bank)')
-    elif all(ch.get(k) is None for k in ('stft1', 'stft2', 'ltft1', 'ltft2')):
-        out.append('Fuel trims (STFT or LTFT)')
+    else:       # both sensors and everything needed to judge their samples
+        out += [CHANNEL_LABELS[k].rstrip(' *') for k in lambda_trims.REQUIRED if ch.get(k) is None]
     return out
 
 
@@ -750,8 +754,9 @@ def gather_samples(p, delay_s=None):
         return ('1', '2')
     banks = pick(('afr',)) if use_afr else pick(('stft', 'ltft'))
 
+    closed = p['corr_mode'] == 'trim'
     target_lambda = None
-    if use_afr:
+    if ch.get('afrtarget') is not None:
         target_lambda = looks_like_lambda(_column_values(ch['afrtarget']))
     ti = ch.get('time')
     parts = collections.defaultdict(list)
@@ -781,9 +786,19 @@ def gather_samples(p, delay_s=None):
                 afrs.append(a)
             afr, trim = combine_banks(afrs, trims, p['afr_min'], p['afr_max'])
             target = _to_afr(col('afrtarget'), bool(target_lambda))
-        else:
-            known = [x for x in trims if x is not None]
-            trim = np.mean(np.vstack(known), axis=0) if known else None
+        elif closed:
+            sig = {k: col(k) for k in ('rpm', 'vetable', 'stft1', 'stft2', 'ltft1', 'ltft2',
+                                       'ltftadd1', 'ltftadd2', 'inj2', 'clt', 'lambda1',
+                                       'lambda2', 'fullload', 'fuelcut', 'warmup', 'catheat',
+                                       'misfire')}
+            sig.update(mapkpa=col('map') * STATE.map_scale, avt=col('vetable'), inj1=col('inj'))
+            if col('afrtarget') is not None:
+                target = sig['target'] = _to_afr(col('afrtarget'), bool(target_lambda))
+            trim1, trim2, code = lambda_trims.condition(
+                sig, nan if t is None else t, p['clt_min'], p['inj_min'], p['stoich'])
+            trim = (trim1 + trim2) / 2.0
+            for key, val in (('trim1', trim1), ('trim2', trim2), ('trim_code', code)):
+                parts[key].append(val)
         for key, val in (('rpm', col('rpm')), ('mapkpa', col('map') * STATE.map_scale),
                          ('avt', col('vetable')), ('afr', afr), ('target', target),
                          ('trim', trim), ('inj', col('inj')), ('clt', col('clt')), ('time', t),
@@ -902,10 +917,44 @@ def _analysis_notes(p, samples):
                               "at the moment they were logged, not the one that caused them. "
                               '<button class="linkbtn" data-on:click="@post(\'/api/delay/estimate\')">'
                               "Estimate the delay from these logs</button>"))
+    if p['corr_mode'] == 'trim' and st['used']:
+        notes += _closed_loop_notes(tun, st)
     for r in STATE.rules:
         if r['col'] < 0:
             notes.append(('warn', f"Filter rule <b>{esc(r['name'])} {esc(r['op'])} {r['value']:g}</b> is inactive: "
                                   "the logs have no such column."))
+    return notes
+
+
+def _closed_loop_notes(tun, st):
+    """What the stock-sensor calibration cannot see, and what looks wrong."""
+    ch = STATE.channels
+    notes = [('info', "Stock lambda sensors measure closed loop only: <b>full throttle is not calibrated</b>. "
+                      "Cells at 85 kPa and above are never leaned, and at most 5% fuel is removed from a cell "
+                      "per pass. After flashing, reset the fuel adaptations and record a new log.")]
+    b1, b2 = st.get('bank_means', (0.0, 0.0))
+    if abs(b1 - b2) > 5.0:
+        notes.append(('bad', f"<b>The banks disagree:</b> bank 1 {b1:+.1f}%, bank 2 {b2:+.1f}%. Look for a vacuum "
+                             "or exhaust leak, an injector or a sensor fault before tuning."))
+    if max(abs(b1), abs(b2)) > 15.0:
+        notes.append(('bad', f"<b>Very large fuel trims</b> (bank 1 {b1:+.1f}%, bank 2 {b2:+.1f}%). Check for a "
+                             "mechanical fault and the sensor settings before flashing."))
+    if st['reasons'].get('misfire'):
+        notes.append(('bad', f"Misfires are in these logs ({st['reasons']['misfire']:,} samples). Fix them first."))
+    if ch.get('lambda1') is None or ch.get('lambda2') is None:
+        notes.append(('warn', "No <b>Lambda Control</b> flags in the log: closed loop is judged from the STFT "
+                              "movement only. Add Lambda Control 1 and 2 to the logger."))
+    if ch.get('inj') is None:
+        notes.append(('warn', "No <b>Injection time</b>: fuel cuts are only recognised from the flags and trims."))
+    if ch.get('ltftadd1') is None or ch.get('ltftadd2') is None:
+        notes.append(('warn', "The <b>additive adaptation</b> is not logged: idle cells are less reliable."))
+    for key, text in (('split', 'bank 1 and bank 2 disagree by more than 7%'),
+                      ('noisy', 'their samples disagree too much')):
+        n = sum(ts.get(key, 0) for ts in tun.table_stats)
+        if n:
+            notes.append(('warn', f"{n:,} cells were left unchanged because {text}."))
+    if st.get('dt', 0) > 0.5:
+        notes.append(('warn', f"The log rate is low (one row every {st['dt']:.1f} s). Log fewer channels."))
     return notes
 
 
@@ -1271,7 +1320,8 @@ def corrmode_frag():
     modes = [('afr', 'Wideband AFR', 'AFR ÷ target. For open loop with fuel trims disabled.'),
              ('afr+trim', 'AFR × fuel trims', 'AFR ÷ target × (1 + trims). The wideband reads the mixture '
                                               'after the trims, so both parts of the error count.'),
-             ('trim', 'Fuel trims only', '1 + (STFT + LTFT). No wideband needed; closed loop only.')]
+             ('trim', 'Stock lambda sensors', 'STFT + LTFT of both banks, from steady closed-loop '
+                                              'samples only. No wideband; full load is not tuned.')]
     return '<div class="choices">' + ''.join(
         f'<button class="choice{" active" if STATE.corr_mode == m else ""}" {_post("/api/corrmode/" + m)}>'
         f'<b>{title}</b><span>{text}</span></button>' for m, title, text in modes) + '</div>'
@@ -1293,8 +1343,11 @@ def optsrow_frag():
                     f'{_post("/api/delay/estimate")}>Estimate</button></span></div>')
         if STATE.delay_info:
             rows.append(f'<div class="dim small">{esc(STATE.delay_info)}</div>')
-    rows.append('<div class="frow"><span>bank <span class="help" data-help="bank"></span></span>'
-                + _seg([('avg', 'both'), ('b1', '1'), ('b2', '2')], STATE.afr_src, '/api/afrsrc/') + '</div>')
+    if STATE.corr_mode == 'trim':
+        rows.append('<div class="dim small">Both banks are always used.</div>')
+    else:
+        rows.append('<div class="frow"><span>bank <span class="help" data-help="bank"></span></span>'
+                    + _seg([('avg', 'both'), ('b1', '1'), ('b2', '2')], STATE.afr_src, '/api/afrsrc/') + '</div>')
     return ''.join(rows)
 
 
@@ -1407,17 +1460,27 @@ def _td(txt, bg, tip, cls=''):
     return f'<td{f" class={chr(34)}{cls}{chr(34)}" if cls else ""}{style} title="{esc(tip)}">{txt}</td>'
 
 
+def tuned_cells(t):
+    """Cells of table t that apply() was allowed to change."""
+    if STATE.tuner.hit is None:
+        return STATE.tuner.W[t] >= STATE.params['minSamples']
+    return STATE.tuner.hit[t]
+
+
 def table_frag(t, facs):
     """The 16x16 grid for table index t in the current view mode."""
     tun, mode = STATE.tuner, STATE.view_mode
     td, ts = tun.tables[t], tun.table_stats[t]
     W, orig, new, fac = tun.W[t], tun.orig[t], tun.new[t], facs[t]
     mins, vmax = STATE.params['minSamples'], STATE.params['maxChange'] / 100.0
+    allowed = tuned_cells(t)
+    why = ('too little data, or the two banks / the samples disagree'
+           if tun.stats.get('corr_mode') == 'trim' else f'below the minimum of {mins:g} samples')
     wmax = max(float(tun.W.max()), 1.0)
 
     def cell(r, c):
         w, o, n = W[r, c], orig[r, c], new[r, c]
-        hit, tuned = w > 0, w >= mins
+        hit, tuned = w > 0, bool(allowed[r, c])
         delta = (n / o - 1.0) if o > 0 else 0.0
         if mode == 'tuned':
             txt = f"{n:.3f}"
@@ -1438,7 +1501,7 @@ def table_frag(t, facs):
         tip = (f"{tun.map_ax[r]:.0f} kPa @ {int(tun.rpm_ax[c])} rpm\n"
                f"original {o:.3f} → new {n:.3f} ({delta * 100:+.1f}%)\n"
                f"factor {fac[r, c]:.3f} · {w:.1f} samples"
-               + ('' if tuned else f"\nbelow the minimum of {mins:g} samples — unchanged" if hit else '\nno data'))
+               + ('' if tuned else f"\n{why} — unchanged" if hit else '\nno data'))
         return _td(txt, bg, tip, '' if tuned else 'low' if hit else 'nodata')
     head = (f"{ts['samples']:.0f} samples · {ts['tuned']} of {td.rows * td.cols} cells tuned"
             f" · change {ts['dmin'] * 100:+.1f} … {ts['dmax'] * 100:+.1f}%")
@@ -1526,11 +1589,11 @@ def _minimap(t):
     """16x16 thumbnail of the change per cell (grey = data, but not tuned)."""
     tun = STATE.tuner
     W, new, old = tun.W[t], tun.new_raw[t], tun.orig_raw[t]
-    vmax, mins = STATE.params['maxChange'] / 100.0, STATE.params['minSamples']
+    vmax, allowed = STATE.params['maxChange'] / 100.0, tuned_cells(t)
     rects = []
     for r, c in zip(*np.nonzero(W > 0)):
         d = new[r, c] / old[r, c] - 1.0 if old[r, c] else 0.0
-        col = css(heat_bg(d, vmax)) if W[r, c] >= mins and d else '#48505d' if W[r, c] >= mins else '#2f3641'
+        col = css(heat_bg(d, vmax)) if allowed[r, c] and d else '#48505d' if allowed[r, c] else '#2f3641'
         rects.append(f'<rect x="{c}" y="{r}" width="1" height="1" fill="{col}"/>')
     rows, cols = W.shape
     return (f'<svg viewBox="0 0 {cols} {rows}" preserveAspectRatio="none" shape-rendering="crispEdges" '
@@ -1572,8 +1635,8 @@ def overview_frag():
     total = max(st['total'], 1)
     ncells = sum(td.rows * td.cols for td in tun.tables)
     tuned = sum(ts['tuned'] for ts in tun.table_stats)
-    changes = [np.abs(n / np.maximum(o, 1) - 1.0)[(w >= STATE.params['minSamples']) & (o > 0)]
-               for n, o, w in zip(tun.new_raw, tun.orig_raw, tun.W)]
+    changes = [np.abs(n / np.maximum(o, 1) - 1.0)[tuned_cells(t) & (o > 0)]
+               for t, (n, o) in enumerate(zip(tun.new_raw, tun.orig_raw))]
     changes = np.concatenate(changes) if changes else np.zeros(0)
     mean = float(changes.mean()) * 100 if changes.size else 0.0
     limit = STATE.params['maxChange'] / 100.0
@@ -2632,7 +2695,7 @@ def _report_csv():
                     f"{(new / old - 1) * 100:+.2f}" if old else "0",
                     tun.orig_raw[t][rr, cc], tun.new_raw[t][rr, cc],
                     f"{tun.W[t][rr, cc]:.2f}", f"{facs[t][rr, cc]:.4f}",
-                    int(tun.W[t][rr, cc] >= STATE.params['minSamples'])])
+                    int(tuned_cells(t)[rr, cc])])
     return buf.getvalue()
 
 
