@@ -289,7 +289,6 @@ class Tuner:
 
         values: np.ndarray aligned with the kept samples (len == mask.sum()).
         Returns (mean, weight) arrays shaped (nt, rows, cols)."""
-        nt = self.nt
         mean = np.zeros_like(self.W)
         weight = np.zeros_like(self.W)
         if self.stored is None:
@@ -357,7 +356,6 @@ class Tuner:
         self.table_stats = []
         self.reverted = False
         for t, td in enumerate(self.tables):
-            old = self.orig[t]
             raw = self.orig_raw[t]
             hit = self.W[t] >= mins
             f = factors[t]
@@ -399,14 +397,12 @@ class Tuner:
             d = np.where(hit & (raw > 0), (newraw / np.maximum(raw, 1)) - 1.0, 0.0)
             hh = self.W[t] > 0
             self.table_stats.append({
-                'hit': int(hh.sum()),
                 'tuned': int(hit.sum()),
                 'split': int(split.sum()),
                 'noisy': int(noisy.sum()),
                 'limited': int(limited.sum()),
                 'held': int((limited & high & (wanted < 1.0)).sum()),
                 'samples': float(self.W[t][hh].sum()) if hh.any() else 0.0,
-                'fac_mean': float(f[hh].mean()) if hh.any() else 1.0,
                 'dmin': float(d.min()) if hit.any() else 0.0,
                 'dmax': float(d.max()) if hit.any() else 0.0,
             })
