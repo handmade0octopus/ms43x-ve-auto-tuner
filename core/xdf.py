@@ -88,12 +88,6 @@ class TableDef:
         return (self.bits // 8) * self.rows * self.cols
 
 
-def parse_xdf(path):
-    """Parse an XDF file into (base_offset, {uniqueid: TableDef})."""
-    with open(path, 'rb') as f:
-        return parse_xdf_data(f.read())
-
-
 def parse_xdf_data(data):
     """Parse XDF bytes into (base_offset, {uniqueid: TableDef})."""
     root = ET.fromstring(data)

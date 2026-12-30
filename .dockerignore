@@ -1,6 +1,5 @@
 dist/
 build/
-legacy/
 __pycache__/
 *.pyc
 *.spec
