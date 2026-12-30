@@ -775,7 +775,6 @@ def gather_samples(p, delay_s=None):
     Conditioning happens log by log so nothing crosses a file boundary."""
     delay_s = p['afr_delay'] / 1000.0 if delay_s is None else delay_s
     ch = STATE.channels
-    head = STATE.logs[0]
     use_afr = p['corr_mode'] in ('afr', 'afr+trim')
     banks = {'b1': ('1',), 'b2': ('2',)}.get(STATE.afr_src, ('1', '2'))
 

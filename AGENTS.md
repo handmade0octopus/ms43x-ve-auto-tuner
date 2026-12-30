@@ -28,7 +28,6 @@ web/index.html   single-page UI (server-rendered markers + Datastar attributes)
 web/static/      style.css, vendored datastar.js (v1.0.4 — do not upgrade casually)
 tests/           pytest suite on synthetic ROM / XDF / logs (conftest.py builds them)
 deploy/          Dockerfile, docker-compose.yml, easy build scripts
-legacy/          superseded PyQt desktop version, kept for reference only
 ```
 
 ## Non-negotiable conventions
