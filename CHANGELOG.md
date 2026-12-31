@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+Wideband with stock sensors ("AFR × fuel trims", switch **each sensor where it is accurate**, on by default).
+
+- Closed loop is corrected from the stock sensors, so a wideband offset is no longer written into the VE tables.
+- Open loop is corrected from the wideband; a negative trim does not remove fuel there, and samples right after a
+  transition, a fuel cut or a quick load change are left out.
+- The wideband is checked against the stock sensors; fuel removal is limited, more so at high load.
+- A lambda input still logged in volts is refused. The MS4X ADX channel names of those inputs are recognised.
+
 ## v0.3.3 (29 Dec 2026)
 
 Better tuning with the stock lambda sensors, based on a contribution by mikeskvlip. **Check your last tune again if you** used the fuel trims of a log made with the MS43X002 ADX, or "Fuel trims only" on an engine with one upstream lambda sensor.

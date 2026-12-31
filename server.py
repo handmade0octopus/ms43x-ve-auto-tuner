@@ -43,6 +43,7 @@ from core import (parse_xdf_data, find_ve_family, resolve_axis, LogFile,
                   read_bytes_robust, write_bytes_robust, CHANNEL_LABELS, MAP_UNITS,
                   firmware, unsupported_equation)
 from core import trims as lambda_trims
+from core import hybrid as wb_hybrid
 from core.logs import _norm
 from core.samples import (combine_banks, in_cell_scatter, looks_like_lambda,
                           shift_earlier, time_to_seconds)
@@ -100,6 +101,8 @@ PARAM_DEFAULTS = {
     'afrDelay': 0,
     'strength': 100, 'maxChange': 15.0, 'minSamples': 5.0,
     'smoothing': 0.0, 'blend': True, 'stoich': 14.7,
+    # wideband + stock sensors: each one where it is accurate (core/hybrid.py)
+    'hybrid': True,
     # fuel trims only
     'steady': True, 'maxLean': MAX_LEAN, 'leanMap': LEAN_KPA, 'bankSplit': BANK_SPLIT,
 }
@@ -730,7 +733,42 @@ def trim_banks():
 
 
 def shown_channels():
-    return [k for k in CHANNEL_KEYS if steady_only() or k not in STEADY_KEYS]
+    return [k for k in CHANNEL_KEYS if steady_only() or hybrid_on() or k not in STEADY_KEYS]
+
+
+def hybrid_on():
+    """Wideband + stock sensors, told apart into closed and open loop."""
+    return STATE.corr_mode == 'afr+trim' and STATE.params['hybrid']
+
+
+def stock_banks():
+    """Banks the ECU really controls. The wideband's bank selection does not apply."""
+    def moving(b):
+        ci = STATE.channels.get('stft' + b)
+        return ci is not None and any(lambda_trims.moves(lg.data[ci]) for lg in STATE.logs if ci in lg.data)
+    logged = tuple(b for b in ('1', '2') if STATE.channels.get('stft' + b) is not None)
+    return tuple(b for b in logged if moving(b)) or logged or ('1', '2')
+
+
+def wideband_in_volts():
+    """True when a mapped wideband channel holds the input voltage, not a mixture
+    (the MS4X ADX logs the lambda inputs in volts until its conversion is changed)."""
+    for key in ('afr1', 'afr2'):
+        ci = STATE.channels.get(key)
+        if ci is None:
+            continue
+        for lg in STATE.logs:
+            if ci not in lg.data:
+                continue
+            name = _norm(lg.header[ci]).split()
+            unit = (lg.units[ci] if ci < len(lg.units) else '').strip().lower()
+            raw = 'downstream' in name and 'afr' not in name       # the ADX channel name
+            volts = raw or lg.header[ci].strip().lower().endswith('(v)') or unit in ('v', 'volt', 'volts')
+            values = lg.col(ci)
+            values = values[np.isfinite(values)]
+            if volts and len(values) and values.max() <= 5.05:
+                return True
+    return False
 
 
 def missing_channels():
@@ -743,6 +781,11 @@ def missing_channels():
             out.append(CHANNEL_LABELS['afrtarget'].rstrip(' *'))
         if ch.get('afr1') is None and ch.get('afr2') is None:
             out.append('Wideband AFR (either bank)')
+        elif wideband_in_volts():
+            out.append('Wideband as AFR or lambda (the mapped channel is in volts: '
+                       'change its conversion in the logger)')
+        if hybrid_on():
+            out += [CHANNEL_LABELS[k] for k in lambda_trims.required_channels(stock_banks()) if ch.get(k) is None]
     elif all(ch.get(k) is None for k in ('stft1', 'stft2', 'ltft1', 'ltft2')):
         out.append('Fuel trims (STFT or LTFT)')
     elif steady_only():
@@ -817,6 +860,26 @@ def gather_samples(p, delay_s=None):
                 afrs.append(a)
             afr, trim = combine_banks(afrs, trims, p['afr_min'], p['afr_max'])
             target = _to_afr(col('afrtarget'), bool(target_lambda))
+            if p['corr_mode'] == 'afr+trim' and p.get('hybrid'):
+                sbanks = stock_banks()
+                sig = {k: col(k) for k in ['rpm', 'clt', 'stft1', 'stft2', 'ltft1', 'ltft2'] + STEADY_KEYS}
+                sig.update(mapkpa=col('map') * STATE.map_scale, avt=col('vetable'), inj1=col('inj'),
+                           target=target)
+                clock = nan if t is None else t
+                totals, closed_code = lambda_trims.condition(sig, clock, p['clt_min'], p['inj_min'],
+                                                             p['stoich'], sbanks)
+                seen = {'1': ('1',), '2': ('2',)}.get(p['wb_sees'], sbanks)
+                open_code, open_trim = wb_hybrid.open_loop(sig, clock, delay_s, p['clt_min'],
+                                                           p['inj_min'], sbanks, seen)
+                kind, code = wb_hybrid.classify(closed_code, open_code)
+                check = afr
+                lean = wb_hybrid.leanest([a for a in afrs if a is not None], check,
+                                         p['afr_min'], p['afr_max'])
+                afr = np.where(kind == wb_hybrid.OPEN, lean, check)
+                trim = np.where(kind == wb_hybrid.OPEN, open_trim, np.mean(np.vstack(totals), axis=0))
+                for key, val in (('kind', kind), ('trim_code', code), ('wb_check', check),
+                                 ('trim1', totals[0]), ('trim2', totals[-1])):
+                    parts[key].append(val)
         else:
             if p['steady']:
                 sig = {k: col(k) for k in ['rpm', 'clt', 'stft1', 'stft2', 'ltft1', 'ltft2'] + STEADY_KEYS}
@@ -842,6 +905,16 @@ def gather_samples(p, delay_s=None):
     return out
 
 
+def wideband_sees():
+    """Which bank(s) the wideband measures: '1', '2', 'both' or None (one sensor,
+    position not said - it may sit behind the collectors)."""
+    if STATE.afr_src in ('b1', 'b2'):
+        return STATE.afr_src[1]
+    if STATE.channels.get('afr1') is not None and STATE.channels.get('afr2') is not None:
+        return 'both'
+    return None
+
+
 def tuner_params():
     """The tuner's snake_case parameters from the session settings."""
     s = STATE.params
@@ -856,7 +929,8 @@ def tuner_params():
         'strength': s['strength'], 'max_change': s['maxChange'],
         'min_samples': s['minSamples'], 'smoothing': s['smoothing'],
         'blend_tables': s['blend'], 'stoich': s['stoich'],
-        'corr_mode': STATE.corr_mode, 'steady': s['steady'],
+        'corr_mode': STATE.corr_mode, 'steady': s['steady'], 'hybrid': s['hybrid'],
+        'wb_sees': wideband_sees(),
         'max_lean': s['maxLean'], 'lean_kpa': s['leanMap'], 'bank_split': s['bankSplit'],
     }
     # resolve custom filter rules to per-sample value arrays
@@ -951,6 +1025,8 @@ def _analysis_notes(p, samples):
                               "Estimate the delay from these logs</button>"))
     if p['corr_mode'] == 'trim':
         notes += _trim_notes(p, samples, tun, st)
+    elif st.get('hybrid'):
+        notes += _hybrid_notes(p, samples, tun, st)
     for r in STATE.rules:
         if r['col'] < 0:
             notes.append(('warn', f"Filter rule <b>{esc(r['name'])} {esc(r['op'])} {r['value']:g}</b> is inactive: "
@@ -1013,6 +1089,74 @@ def _trim_notes(p, samples, tun, st):
     return notes
 
 
+def _hybrid_notes(p, samples, tun, st):
+    """What the wideband + stock sensor calibration found out, and what looks wrong."""
+    ch, banks, notes = STATE.channels, stock_banks(), []
+    if samples.get('time') is None:
+        notes.append(('bad', "The <b>Timestamp</b> channel has no usable numbers, so closed and open loop "
+                             "cannot be told apart."))
+    if not st['used']:
+        return notes
+    if st.get('lean_high'):
+        notes.append(('bad', f"<b>DANGER:</b> {st['lean_high']:,} open-loop samples at {p['lean_kpa']:g} kPa and above "
+                             f"are leaner than lambda {wb_hybrid.LEAN_LAMBDA:g}. Stop full-load runs and check the "
+                             "fuel supply and the sensor."))
+    seen = st.get('wb_offset')
+    rejected = st['reasons'].get(wb_hybrid.REJECTED, 0)
+    if seen is None:
+        notes.append(('warn', f"Less than {wb_hybrid.WB_CHECK_S:g} s of steady closed loop: the wideband could not be "
+                              "checked, so open-loop readings can only <b>add</b> fuel."))
+    elif abs(seen - 1) > wb_hybrid.WB_REJECT:
+        notes.append(('bad', f"<b>The wideband does not agree with the stock sensors:</b> it reads lambda {seen:.2f} "
+                             f"where they hold 1.00. {rejected:,} open-loop samples were not used. Check the sensor, "
+                             "its conversion in the logger and exhaust leaks."))
+    elif abs(seen - 1) > wb_hybrid.WB_WARN:
+        notes.append(('warn', f"In closed loop the wideband reads lambda {seen:.3f}. " + (
+            "It reads rich, so open-loop readings were corrected towards more fuel."
+            if seen < 1 else "It reads lean; its readings were left as they are.")
+            + " Nothing is leaned at high load until it agrees within 3%."))
+    else:
+        notes.append(('info', f"Wideband check: it reads lambda {seen:.3f} while the stock sensors hold 1.00."))
+    lean = min(p['max_lean'], p['max_change'])
+    notes.append(('info', f"Used {st.get('closed_s', 0):,.0f} s of closed loop (stock sensors) and "
+                          f"{st.get('open_s', 0):,.0f} s of open loop (wideband). At most {lean:g}% fuel is removed "
+                          f"from a cell per pass; from {p['lean_kpa']:g} kPa on at most "
+                          f"{min(lean, wb_hybrid.HIGH_LEAN):g}%, and only on wideband evidence. After flashing, reset "
+                          "the fuel adaptations and record a new log."))
+    if not st.get('open_n'):
+        notes.append(('info', "No usable open-loop samples: <b>full load was not tuned</b>."))
+    b1, b2 = st.get('bank_means', (0.0, 0.0))
+    if abs(b1 - b2) > 5.0:
+        notes.append(('bad', f"<b>The banks disagree:</b> bank 1 {b1:+.1f}%, bank 2 {b2:+.1f}%. Look for a vacuum "
+                             "or exhaust leak, an injector or a sensor fault before tuning."))
+    if max(abs(b1), abs(b2)) > 15.0:
+        notes.append(('bad', f"<b>Very large fuel trims</b> (bank 1 {b1:+.1f}%, bank 2 {b2:+.1f}%). Check for a "
+                             "mechanical fault and the sensor settings before flashing."))
+    if st.get('boost', 1.0) > 1.001 and st.get('open_n'):
+        notes.append(('info', f"The banks differ, so open-loop samples got {100 * (st['boost'] - 1):.1f}% more fuel "
+                              "for the leaner bank."))
+    if st['reasons'].get('misfire') or st['reasons'].get('open loop: misfire'):
+        notes.append(('bad', "Misfires are in these logs. Fix them first."))
+    if any(ch.get('lambda' + b) is None for b in banks) or ch.get('fullload') is None:
+        notes.append(('warn', "Add the <b>Lambda Control</b> and <b>Full Load</b> flags to the logger: without them "
+                              "closed and open loop are judged from the STFT movement only."))
+    if ch.get('inj') is None:
+        notes.append(('warn', "No <b>Injection time</b>: fuel cuts are only recognised from the flags and trims."))
+    for key, text in (('split', f"the banks differ by more than {p['bank_split']:g}% there"),
+                      ('conflict', "closed and open loop ask for very different corrections"),
+                      ('noisy', "their samples disagree too much")):
+        n = sum(ts[key] for ts in tun.table_stats)
+        if n:
+            notes.append(('warn', f"{n:,} cells were left unchanged because {text}."))
+    held = sum(ts['held'] for ts in tun.table_stats)
+    if held:
+        notes.append(('warn', f"{held:,} cells at {p['lean_kpa']:g} kPa and above ask for much less fuel and were "
+                              "held back."))
+    if st.get('dt', 0) > 0.5:
+        notes.append(('warn', f"The log rate is low (one row every {st['dt']:.1f} s). Log fewer channels."))
+    return notes
+
+
 DELAY_STEPS = np.arange(0, 1001, 25)       # ms
 
 
@@ -1021,7 +1165,8 @@ def estimate_delay():
     Returns (delay_ms or None, message)."""
     if not ready() or STATE.corr_mode == 'trim':
         return None, 'The delay can only be estimated with wideband data and all channels mapped.'
-    p = tuner_params()
+    # judged on every sample with AFR / target x trims, whatever its loop state
+    p = dict(tuner_params(), hybrid=False)
     tun = STATE.tuner
     curve = []
     for d in DELAY_STEPS:
@@ -1238,7 +1383,7 @@ def steps_frag():
 def change_limits():
     """The largest change per cell, as text."""
     up = STATE.params['maxChange']
-    down = min(up, STATE.params['maxLean']) if STATE.corr_mode == 'trim' else up
+    down = min(up, STATE.params['maxLean']) if STATE.corr_mode == 'trim' or hybrid_on() else up
     return f'±{up:g}%' if up == down else f'+{up:g} / −{down:g}%'
 
 
@@ -1357,6 +1502,8 @@ def chanmap_frag():
     header = STATE.logs[0].header
     need = {'rpm', 'map', 'vetable'} | (set(lambda_trims.required_channels(trim_banks())) if steady_only() else
                                         set() if STATE.corr_mode == 'trim' else {'afrtarget'})
+    if hybrid_on():
+        need |= set(lambda_trims.required_channels(stock_banks()))
     cells = []
     for k in shown_channels():
         cur = STATE.channels.get(k)
@@ -1382,8 +1529,8 @@ def _seg(items, active, url):
 
 def corrmode_frag():
     modes = [('afr', 'Wideband AFR', 'AFR ÷ target. For open loop with fuel trims disabled.'),
-             ('afr+trim', 'AFR × fuel trims', 'AFR ÷ target × (1 + trims). The wideband reads the mixture '
-                                              'after the trims, so both parts of the error count.'),
+             ('afr+trim', 'AFR × fuel trims', 'Wideband with the stock sensors: they measure in closed loop, '
+                                              'the wideband in open loop, and each checks the other.'),
              ('trim', 'Fuel trims only', '1 + (STFT + LTFT). For the stock lambda sensors, no wideband needed; '
                                          'closed loop only, full load is not tuned.')]
     return '<div class="choices">' + ''.join(
@@ -1424,6 +1571,14 @@ def optsrow_frag():
         if STATE.delay_info:
             rows.append(f'<div class="dim small">{esc(STATE.delay_info)}</div>')
         rows.append(_bank_row())
+        if STATE.corr_mode == 'afr+trim':
+            rows.append(f'<label><input type="checkbox"{" checked" if STATE.params["hybrid"] else ""} '
+                        'data-bind="params.hybrid" data-on:change="@post(\'/api/params\')"> each sensor where it '
+                        'is accurate <span class="help" data-help="hybrid"></span></label>')
+            if STATE.params['hybrid']:
+                rows += [_limit_row('max leaning', 'maxlean', 'maxLean', 1, '% per cell'),
+                         _limit_row('no leaning from', 'leanmap', 'leanMap', 5, 'kPa'),
+                         _limit_row('bank difference', 'banksplit', 'bankSplit', 1, '% at most')]
     else:
         rows.append(f'<label><input type="checkbox"{" checked" if STATE.params["steady"] else ""} '
                     'data-bind="params.steady" data-on:change="@post(\'/api/params\')"> steady closed loop only '
@@ -1561,7 +1716,8 @@ def table_frag(t, facs):
     mins, vmax = STATE.params['minSamples'], STATE.params['maxChange'] / 100.0
     allowed = tuned_cells(t)
     why = ('too little data, or the banks or samples disagree'
-           if tun.stats.get('corr_mode') == 'trim' else f'below the minimum of {mins:g} samples')
+           if tun.stats.get('corr_mode') == 'trim' or tun.stats.get('hybrid')
+           else f'below the minimum of {mins:g} samples')
     wmax = max(float(tun.W.max()), 1.0)
 
     def cell(r, c):
@@ -1769,8 +1925,10 @@ def overview_frag():
 <p>Each sample goes to the table given by the <i>active VE table</i> channel; 4.3 means 70% VE 4 and 30% VE 5,
 matching the ECU's own interpolation. Within a table it is spread over the four surrounding cells.</p>
 <p>The factor of a cell is the weighted mean of its samples. New VE = original × (1 + strength × (factor − 1)),
-limited to the maximum change and the range of the table. With fuel trims only, removing fuel has its own,
-tighter limits.</p>
+limited to the maximum change and the range of the table. With fuel trims only, and with the wideband plus
+stock sensors, removing fuel has its own, tighter limits.</p>
+<p>Wideband plus stock sensors: in closed loop the factor is 1 + trims; in open loop it is measured lambda ÷
+target lambda, counting only trims that add fuel. A wideband that reads rich in closed loop is corrected.</p>
 <p>Corrections that never settle usually come from somewhere else: injector data, intake air temperature
 (compare it with the log channel view) or exhaust leaks ahead of the wideband.</p></details>"""
 
@@ -2612,10 +2770,10 @@ async def api_units(u: str, signals: dict = Depends(read_signals)):
 
 @app.post("/api/params")
 async def api_params(signals: dict = Depends(read_signals)):
-    steady = STATE.params['steady']
+    switches = (STATE.params['steady'], STATE.params['hybrid'])
     _, fixed = _sync(signals)
-    # the switch decides which channels and options there are
-    groups = ('source', 'logs') if STATE.params['steady'] != steady else ()
+    # these switches decide which channels and options there are
+    groups = ('source', 'logs') if (STATE.params['steady'], STATE.params['hybrid']) != switches else ()
     return await _settings_changed(*groups, **fixed)
 
 
