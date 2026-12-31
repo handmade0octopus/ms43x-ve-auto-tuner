@@ -59,9 +59,13 @@ This tool only makes sense together with the MS4x community's work:
   the four surrounding MAP × RPM cells.
 - **Correction source** (per sample):
   - *Wideband AFR vs target* — `AFR ÷ AFR target`
-  - *AFR × fuel trims* — `AFR ÷ target × (1 + trims/100)`. The wideband reads the
-    mixture after the trims were applied, so the trim is the part of the VE error
-    the ECU already hides and AFR ÷ target the part that is left.
+  - *AFR × fuel trims* — wideband plus stock sensors. The basic relation is
+    `AFR ÷ target × (1 + trims/100)`; with **each sensor where it is accurate** (default):
+    closed loop takes `1 + trims` from the stock sensors, open loop takes
+    `AFR ÷ target` from the wideband (only trims that add fuel count). The wideband is
+    checked in closed loop: corrected if it reads rich, ignored if it is off by more
+    than 8 %. Removing fuel is limited, and tighter at high load. Switched off, the
+    basic relation is applied to every sample.
   - *Fuel trims only* — `1 + (STFT + LTFT)/100`, lambda/AFR channels disabled
 - **Wideband handling**: AFR or lambda (detected from the values), any stoich AFR,
   and compensation of the exhaust transport and sensor delay. The delay can be

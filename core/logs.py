@@ -22,11 +22,13 @@ CHANNEL_PATTERNS = {
     'vetable':   ['active ve table u', 'active ve table', 've table', 'active ve'],
     'afr1':      ['downstream lambda sensor input bank 1 lsdowninput1 afr',
                   'afr 1 afr', 'afr1 afr', 'afr 1', 'afr1', 'wideband 1 afr', 'lambda 1',
+                  # the MS4X ADX name; refused while it is still in volts
+                  'downstream lambda sensor input bank 1',
                   'wideband afr 1', 'wideband afr', 'wideband lambda', 'wideband',
                   'afr', 'lambda'],
     'afr2':      ['downstream lambda sensor input bank 2 lsdowninput2 afr',
                   'afr 2 afr', 'afr2 afr', 'afr 2', 'afr2', 'wideband 2 afr', 'lambda 2',
-                  'wideband afr 2'],
+                  'wideband afr 2', 'downstream lambda sensor input bank 2'],
     'afrtarget': ['air fuel ratio target', 'afr target', 'target afr', 'afr targ',
                   'lambda target', 'target lambda'],
     # additive first: 'ltft 1' would also match 'LTFT 1 add'

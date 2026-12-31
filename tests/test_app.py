@@ -34,7 +34,7 @@ def test_neutral_xdl_trim_keeps_the_afr_error(browser):
 
 def test_selected_bank_uses_its_own_trim(browser):
     log = make_log(afr_1=14.7, afr_2=16.17, ltft_1=5, ltft_2=-5)
-    browser.load(log).post('/api/corrmode/afr+trim')
+    browser.load(log).post('/api/corrmode/afr+trim', params={'hybrid': False})   # plain formula
     browser.post('/api/afrsrc/b2')
     browser.analyze()
     assert browser.factor() == pytest.approx(1.1 * 0.95, abs=1e-6)
